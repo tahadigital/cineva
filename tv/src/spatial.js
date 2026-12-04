@@ -120,34 +120,62 @@
 
   function isElementVisible(el) {
     if (!el || el.disabled) return false;
+    if (el.hidden) return false;
+    // Fast path for real browsers / Tizen Chromium M69: avoid O(depth) getComputedStyle per card.
+    if (typeof el.offsetWidth === 'number' && typeof el.offsetHeight === 'number') {
+      if (el.offsetWidth === 0 && el.offsetHeight === 0) return false;
+      if (el.offsetParent === null && el.tagName !== 'BODY') {
+        var st = root.getComputedStyle ? root.getComputedStyle(el) : null;
+        if (!st || st.position !== 'fixed' || st.display === 'none' || st.visibility === 'hidden') {
+          return false;
+        }
+      }
+      return true;
+    }
     var node = el;
     while (node && node.nodeType === 1) {
-      if (node.hidden || node.getAttribute('hidden') !== null) return false;
-      var style = root.getComputedStyle ? root.getComputedStyle(node) : null;
-      if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+      if (node.hidden || (node.getAttribute && node.getAttribute('hidden') !== null)) return false;
       node = node.parentNode;
     }
     var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
     return !!(r && r.width > 0 && r.height > 0);
   }
 
+  function isScrollContainer(el) {
+    if (!el || !el.classList) return false;
+    return el.classList.contains('tv-rail-row')
+      || el.classList.contains('tv-content')
+      || el.classList.contains('tv-episode-list')
+      || el.classList.contains('tv-nav')
+      || el.classList.contains('tv-modal');
+  }
+
   function scrollIntoCenter(el) {
     if (!el || !el.parentNode) return;
     var parent = el.parentNode;
+    var eRect = null;
     while (parent && parent !== document.body && parent.nodeType === 1) {
-      var st = root.getComputedStyle ? root.getComputedStyle(parent) : null;
-      if (st) {
-        if ((st.overflowX === 'auto' || st.overflowX === 'scroll') && parent.scrollWidth > parent.clientWidth) {
+      if (isScrollContainer(parent)) {
+        var canX = parent.scrollWidth > parent.clientWidth + 2;
+        var canY = parent.scrollHeight > parent.clientHeight + 2;
+        if (canX || canY) {
           var pRect = parent.getBoundingClientRect();
-          var eRect = el.getBoundingClientRect();
-          var deltaX = (eRect.left + eRect.width / 2) - (pRect.left + pRect.width / 2);
-          parent.scrollLeft = Math.max(0, parent.scrollLeft + deltaX);
-        }
-        if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && parent.scrollHeight > parent.clientHeight) {
-          var pRectY = parent.getBoundingClientRect();
-          var eRectY = el.getBoundingClientRect();
-          var deltaY = (eRectY.top + eRectY.height / 2) - (pRectY.top + pRectY.height / 2);
-          parent.scrollTop = Math.max(0, parent.scrollTop + deltaY);
+          if (!eRect) eRect = el.getBoundingClientRect();
+          if (canX) {
+            var deltaX = (eRect.left + eRect.width / 2) - (pRect.left + pRect.width / 2);
+            if (Math.abs(deltaX) > 24) {
+              parent.scrollLeft = Math.max(0, Math.round(parent.scrollLeft + deltaX));
+              eRect = null;
+            }
+          }
+          if (canY) {
+            if (!eRect) eRect = el.getBoundingClientRect();
+            var deltaY = (eRect.top + eRect.height / 2) - (pRect.top + pRect.height / 2);
+            if (Math.abs(deltaY) > 24) {
+              parent.scrollTop = Math.max(0, Math.round(parent.scrollTop + deltaY));
+              eRect = null;
+            }
+          }
         }
       }
       parent = parent.parentNode;
@@ -199,9 +227,9 @@
     }
     if (typeof el.focus === 'function') {
       try {
-        el.focus();
+        el.focus({ preventScroll: true });
       } catch (err) {
-        // Ignore non-focusable browser quirks
+        try { el.focus(); } catch (err2) {}
       }
     }
     scrollIntoCenter(el);
@@ -323,11 +351,16 @@
       }
     });
 
+    var lastMouseX = -1;
+    var lastMouseY = -1;
     document.addEventListener('mouseover', function (event) {
+      if (event.clientX === lastMouseX && event.clientY === lastMouseY) return;
+      lastMouseX = event.clientX;
+      lastMouseY = event.clientY;
       var node = event.target;
       while (node && node !== document.body && node.nodeType === 1) {
         if (node.getAttribute && node.getAttribute('data-tv-focusable') === 'true') {
-          if (isElementVisible(node)) {
+          if (node !== state.current && isElementVisible(node)) {
             focusElement(node);
           }
           break;

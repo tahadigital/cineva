@@ -94,10 +94,32 @@
         try {
           avplay.open(url);
           avplay.setDisplayRect(0, 0, 1920, 1080);
+          var isUhd = false;
           try {
-            avplay.setDisplayMethod('PLAYER_DISPLAY_MODE_FULL_SCREEN');
+            isUhd = !!(root.webapis && root.webapis.productinfo && typeof root.webapis.productinfo.isUdPanelSupported === 'function' && root.webapis.productinfo.isUdPanelSupported());
+          } catch (eUhd) {
+            isUhd = false;
+          }
+          var isAdaptive = /\.(?:m3u8|mpd)(?:[?#]|$)/i.test(String(url || '')) || (opts && opts.type === 'hls');
+          if (isAdaptive) {
+            try {
+              avplay.setStreamingProperty('ADAPTIVE_INFO', 'STARTBITRATE=HIGHEST' + (isUhd ? '|FIXED_MAX_RESOLUTION=3840X2160' : ''));
+            } catch (eAdp) {
+              try {
+                avplay.setStreamingProperty('ADAPTIVE_INFO', 'STARTBITRATE=HIGHEST');
+              } catch (eAdp2) {
+                // Optional adaptive bitrate property
+              }
+            }
+          }
+          try {
+            avplay.setDisplayMethod('PLAYER_DISPLAY_MODE_LETTER_BOX');
           } catch (e1) {
-            // Optional on some Tizen models
+            try {
+              avplay.setDisplayMethod('PLAYER_DISPLAY_MODE_FULL_SCREEN');
+            } catch (e1b) {
+              // Optional on some Tizen models
+            }
           }
           if (opts && opts.externalSubtitle) {
             try {

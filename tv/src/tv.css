@@ -15,11 +15,11 @@ body {
   height: 100%;
   overflow: hidden;
   background-color: #060913;
-  color: #f3f6ff;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  font-size: 20px;
+  color: #f6f8ff;
+  font-family: "SamsungOne", "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  font-size: 21px;
   line-height: 1.35;
-  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 [hidden] {
@@ -27,11 +27,7 @@ body {
 }
 
 .tv-body {
-  background-color: #060913;
-  background-image:
-    radial-gradient(circle at 14% 12%, rgba(124, 58, 237, 0.22), rgba(6, 9, 19, 0) 44%),
-    radial-gradient(circle at 86% 14%, rgba(6, 182, 212, 0.16), rgba(6, 9, 19, 0) 42%),
-    linear-gradient(160deg, #090d1b 0%, #060913 55%, #04060d 100%);
+  background-color: #070a14;
 }
 
 /* 1920x1080 overscan-safe 48px outer padding */
@@ -50,10 +46,9 @@ body {
   height: 100%;
   margin-right: 36px;
   padding: 26px 18px;
-  border-radius: 26px;
-  background: rgba(14, 19, 36, 0.88);
-  border: 1px solid rgba(148, 163, 216, 0.16);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  border-radius: 24px;
+  background-color: #0e1324;
+  border: 1px solid rgba(148, 163, 216, 0.2);
   display: -webkit-flex;
   display: flex;
   -webkit-flex-direction: column;
@@ -95,7 +90,6 @@ body {
 .tv-brand-name {
   font-size: 30px;
   font-weight: 800;
-  letter-spacing: -0.02em;
   color: #ffffff;
 }
 
@@ -106,9 +100,9 @@ body {
 .tv-brand-badge {
   display: inline-block;
   margin-top: 3px;
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 700;
-  letter-spacing: 0.14em;
+  letter-spacing: 1px;
   color: #7dd3fc;
   text-transform: uppercase;
 }
@@ -130,14 +124,13 @@ body {
   border: 2px solid transparent;
   border-radius: 16px;
   background: transparent;
-  color: #b7c3e0;
+  color: #c5d1ec;
   font-family: inherit;
-  font-size: 21px;
-  font-weight: 600;
+  font-size: 22px;
+  font-weight: 700;
   text-align: left;
   cursor: pointer;
   outline: none;
-  transition: transform 120ms ease, background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
 }
 
 .tv-nav-item.active {
@@ -175,17 +168,14 @@ body {
   margin-right: 10px;
   border-radius: 50%;
   background: #22d3ee;
-  box-shadow: 0 0 12px rgba(34, 211, 238, 0.8);
 }
 
 .tv-status-dot.companion {
   background: #34d399;
-  box-shadow: 0 0 12px rgba(52, 211, 153, 0.8);
 }
 
 .tv-status-dot.offline {
   background: #f59e0b;
-  box-shadow: 0 0 12px rgba(245, 158, 11, 0.7);
 }
 
 .tv-status-text {
@@ -196,8 +186,8 @@ body {
 
 .tv-status-sub {
   margin-top: 4px;
-  font-size: 14px;
-  color: #93a2c7;
+  font-size: 16px;
+  color: #aebfe2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -240,12 +230,11 @@ body {
   font-weight: 800;
   color: #ffffff;
   margin-right: 16px;
-  letter-spacing: -0.02em;
 }
 
 .tv-page-meta {
-  font-size: 18px;
-  color: #8ea0c7;
+  font-size: 19px;
+  color: #aec0e4;
 }
 
 .tv-topbar-right {
@@ -281,39 +270,45 @@ body {
   padding: 6px 10px 40px 4px;
 }
 
-/* Global High-Contrast TV Focus Ring */
+/* Global High-Contrast TV Focus Ring (1:1 pixel-aligned, zero scale/blur for crisp Chromium M69 text) */
 [data-tv-focusable="true"]:focus,
 .tv-focused {
   outline: none !important;
   border-color: #22d3ee !important;
-  box-shadow:
-    0 0 0 4px rgba(124, 58, 237, 0.85),
-    0 0 28px rgba(6, 182, 212, 0.65) !important;
-  transform: scale(1.03);
+  box-shadow: 0 0 0 3px #7c3aed !important;
   z-index: 5;
+}
+
+.tv-card.tv-focused,
+.tv-card:focus {
+  background-color: #192340;
+}
+
+.tv-sport-row.tv-focused,
+.tv-sport-row:focus {
+  background-color: #192340;
 }
 
 .tv-nav-item.tv-focused,
 .tv-nav-item:focus {
-  background: linear-gradient(90deg, rgba(124, 58, 237, 0.45) 0%, rgba(59, 130, 246, 0.35) 55%, rgba(6, 182, 212, 0.28) 100%);
+  background-color: #23305c;
   color: #ffffff;
 }
 
 /* Hero Spotlight */
 .tv-hero {
   position: relative;
-  min-height: 310px;
+  min-height: 300px;
   margin-bottom: 32px;
   padding: 34px 38px;
-  border-radius: 26px;
+  border-radius: 24px;
   overflow: hidden;
-  background: linear-gradient(125deg, #161d39 0%, #0c1225 58%, #0a1b2b 100%);
-  border: 1px solid rgba(124, 58, 237, 0.32);
-  box-shadow: 0 24px 54px rgba(0, 0, 0, 0.48);
+  background: linear-gradient(125deg, #141c38 0%, #0e1429 52%, #0a1020 100%);
+  border: 1px solid rgba(124, 58, 237, 0.42);
   display: -webkit-flex;
   display: flex;
-  -webkit-align-items: flex-end;
-  align-items: flex-end;
+  -webkit-align-items: center;
+  align-items: center;
   -webkit-justify-content: space-between;
   justify-content: space-between;
 }
@@ -326,7 +321,7 @@ body {
   left: 0;
   background-size: cover;
   background-position: center;
-  opacity: 0.28;
+  opacity: 0.22;
 }
 
 .tv-hero-shade {
@@ -335,13 +330,53 @@ body {
   right: 0;
   bottom: 0;
   left: 0;
-  background: linear-gradient(90deg, rgba(6, 9, 19, 0.96) 0%, rgba(6, 9, 19, 0.78) 56%, rgba(6, 9, 19, 0.25) 100%);
+  background: linear-gradient(90deg, rgba(6, 9, 19, 0.96) 0%, rgba(6, 9, 19, 0.8) 58%, rgba(6, 9, 19, 0.35) 100%);
 }
 
 .tv-hero-body {
   position: relative;
   z-index: 2;
-  max-width: 780px;
+  max-width: 820px;
+  -webkit-flex: 1;
+  flex: 1;
+}
+
+.tv-hero-emblem {
+  position: relative;
+  z-index: 2;
+  width: 240px;
+  height: 240px;
+  min-width: 240px;
+  margin-left: 32px;
+  padding: 20px;
+  border-radius: 22px;
+  background-color: #0b1122;
+  border: 1px solid rgba(148, 163, 216, 0.28);
+  display: -webkit-flex;
+  display: flex;
+  -webkit-align-items: center;
+  align-items: center;
+  -webkit-justify-content: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.tv-hero-emblem img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.tv-hero-emblem.is-poster {
+  width: 184px;
+  height: 248px;
+  min-width: 184px;
+  padding: 0;
+}
+
+.tv-hero-emblem.is-poster img {
+  object-fit: cover;
 }
 
 .tv-hero-kicker {
@@ -400,7 +435,6 @@ body {
   cursor: pointer;
   outline: none;
   color: #ffffff;
-  transition: transform 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
 }
 
 .tv-btn-primary {
@@ -471,9 +505,9 @@ body {
   min-width: 248px;
   margin-right: 20px;
   margin-bottom: 20px;
-  border-radius: 20px;
-  background: rgba(17, 23, 42, 0.9);
-  border: 2px solid rgba(148, 163, 216, 0.16);
+  border-radius: 18px;
+  background-color: #11172a;
+  border: 2px solid rgba(148, 163, 216, 0.2);
   overflow: hidden;
   text-align: left;
   color: #ffffff;
@@ -481,7 +515,6 @@ body {
   cursor: pointer;
   outline: none;
   padding: 0;
-  transition: transform 130ms ease, border-color 130ms ease, box-shadow 130ms ease;
 }
 
 .tv-card-poster {
@@ -499,6 +532,16 @@ body {
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+/* Crisp uncropped channel logos for Live TV cards */
+.tv-card-live .tv-card-poster {
+  background: linear-gradient(145deg, #131c36 0%, #0b1020 100%);
+  padding: 18px 24px;
+}
+
+.tv-card-live .tv-card-poster img {
+  object-fit: contain;
 }
 
 .tv-card-fallback {
@@ -563,7 +606,7 @@ body {
 }
 
 .tv-card-title {
-  font-size: 19px;
+  font-size: 20px;
   font-weight: 700;
   color: #ffffff;
   white-space: nowrap;
@@ -573,8 +616,8 @@ body {
 }
 
 .tv-card-meta {
-  font-size: 15px;
-  color: #94a6cc;
+  font-size: 16px;
+  color: #afc0e2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -652,26 +695,33 @@ body {
 }
 
 .tv-sport-league {
-  font-size: 15px;
-  color: #93a7cf;
-  margin-bottom: 3px;
+  font-size: 16px;
+  color: #aec0e4;
+  margin-bottom: 4px;
 }
 
 .tv-sport-title {
-  font-size: 21px;
+  font-size: 22px;
   font-weight: 700;
   color: #ffffff;
 }
 
 .tv-sport-channel {
-  padding: 8px 16px;
+  padding: 9px 16px;
   border-radius: 12px;
-  background: rgba(6, 182, 212, 0.16);
-  border: 1px solid rgba(6, 182, 212, 0.45);
-  color: #a5f3fc;
-  font-size: 16px;
+  background: rgba(148, 163, 216, 0.14);
+  border: 1px solid rgba(148, 163, 216, 0.3);
+  color: #cbd7f2;
+  font-size: 17px;
   font-weight: 700;
   margin-left: 16px;
+  white-space: nowrap;
+}
+
+.tv-sport-channel.playable {
+  background: rgba(6, 182, 212, 0.22);
+  border-color: #22d3ee;
+  color: #e0f7ff;
 }
 
 /* Search & On-Screen TV Keyboard */
@@ -910,10 +960,9 @@ body {
 }
 
 .tv-modal {
-  border-radius: 26px;
-  background: linear-gradient(155deg, #131a33 0%, #0a0f20 100%);
-  border: 1px solid rgba(124, 58, 237, 0.4);
-  box-shadow: 0 32px 80px rgba(0, 0, 0, 0.7);
+  border-radius: 24px;
+  background-color: #11172e;
+  border: 2px solid rgba(124, 58, 237, 0.45);
   padding: 34px;
   max-height: 90%;
   overflow-y: auto;
@@ -1204,12 +1253,11 @@ body {
   z-index: 95;
   padding: 16px 24px;
   border-radius: 16px;
-  background: rgba(15, 23, 46, 0.96);
-  border: 2px solid rgba(6, 182, 212, 0.6);
+  background-color: #0f172e;
+  border: 2px solid rgba(6, 182, 212, 0.7);
   color: #ffffff;
   font-size: 19px;
   font-weight: 700;
-  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.6);
 }
 
 .tv-toast.error {

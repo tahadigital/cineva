@@ -264,6 +264,244 @@
     return out;
   }
 
+  var SPOREKRANI_MARKER = 'window.__INITIAL_STATE__=';
+  var REGION_RE = /^\s*(?:\[\s*(?:tr|en|us|uk|de|fr|es)\s*\]\s*|(?:(?:vip\s+)?(?:tr|en|us|uk|de|fr|es)|turkey|intl)\s*[:|\u27A4\u2605\u2022\-]+\s*)/;
+  var QUALITY_RE = /(?:[\s|\[\]()\-]+(?:fhd|hd|uhd|sd|raw|hevc|h265|4k|1080p|720p|50fps|fps)\b[\s|\[\]()\-]*)+$/;
+  var NONALNUM_RE = /[^a-z0-9+]/g;
+  var COMMENTARY_NOISE_RE = /basin toplantisi|spor bulteni|mac (?:onu|sonu|ozel)|tekrar/;
+  var CHANNEL_ALIASES = {
+    ssport1: 'ssport',
+    smartsporhd: 'sporsmart',
+    smartspor: 'sporsmart',
+    smartspor2: 'sporsmart2',
+    trtsporstar: 'trtsporyildiz',
+    beinsport1: 'beinsports1',
+    beinsport2: 'beinsports2',
+    beinsport3: 'beinsports3',
+    beinsport4: 'beinsports4',
+    beinsport5: 'beinsports5',
+    beinsportmax1: 'beinsportsmax1',
+    beinsportmax2: 'beinsportsmax2',
+    beinsportshaber: 'beinsportshaber'
+  };
+
+  function asciiFold(value) {
+    var text = String(value || '')
+      .replace(/\u0131/g, 'i')
+      .replace(/\u0130/g, 'i')
+      .replace(/I/g, 'i')
+      .replace(/\u015f/g, 's').replace(/\u015e/g, 's')
+      .replace(/\u011f/g, 'g').replace(/\u011e/g, 'g')
+      .replace(/\u00fc/g, 'u').replace(/\u00dc/g, 'u')
+      .replace(/\u00f6/g, 'o').replace(/\u00d6/g, 'o')
+      .replace(/\u00e7/g, 'c').replace(/\u00c7/g, 'c');
+    if (typeof text.normalize === 'function') {
+      text = text.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+    }
+    return text.toLowerCase();
+  }
+
+  function channelKey(name) {
+    var text = asciiFold(name);
+    text = text.replace(REGION_RE, '');
+    text = text.replace(QUALITY_RE, '');
+    var normalized = text.replace(NONALNUM_RE, '');
+    return CHANNEL_ALIASES[normalized] || normalized;
+  }
+
+  function cleanLabel(value, limit) {
+    if (typeof value !== 'string') return '';
+    return value.replace(/\s+/g, ' ').trim().slice(0, limit || 180);
+  }
+
+  function getTurkeyDateIso(dateObj) {
+    var baseMs = dateObj && typeof dateObj.getTime === 'function' ? dateObj.getTime() : Date.now();
+    var tr = new Date(baseMs + 3 * 3600 * 1000);
+    var y = tr.getUTCFullYear();
+    var m = tr.getUTCMonth() + 1;
+    var d = tr.getUTCDate();
+    return y + '-' + (m < 10 ? '0' + m : String(m)) + '-' + (d < 10 ? '0' + d : String(d));
+  }
+
+  function extractJsonObjectAfter(page, marker) {
+    var src = String(page || '');
+    var idx = src.indexOf(marker);
+    if (idx < 0) return null;
+    var i = idx + marker.length;
+    var len = src.length;
+    while (i < len && /\s/.test(src.charAt(i))) i++;
+    if (i >= len || src.charAt(i) !== '{') return null;
+    var start = i;
+    var depth = 0;
+    var inStr = false;
+    var escaped = false;
+    var ch;
+    for (; i < len; i++) {
+      ch = src.charAt(i);
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+      } else {
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            return JSON.parse(src.slice(start, i + 1));
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function parseSporekrani(page, dayIso) {
+    var data = extractJsonObjectAfter(page, SPOREKRANI_MARKER);
+    if (!data || !data.common) {
+      throw new Error('Spor yayın rehberi şu anda okunamadı.');
+    }
+    var common = data.common;
+    var rows = null;
+    var channelMap = {};
+    if (Array.isArray(common.eventRows)) {
+      rows = common.eventRows;
+      if (common.eventChannels && typeof common.eventChannels === 'object') {
+        channelMap = common.eventChannels;
+      }
+    } else if (Array.isArray(common.events)) {
+      rows = common.events;
+    } else {
+      throw new Error('Spor yayın rehberi verisi bulunamadı.');
+    }
+
+    var date = String(dayIso || getTurkeyDateIso());
+    var timeRe = new RegExp('^' + date.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ' (?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d$');
+    var events = [];
+    var seen = {};
+    var matchedDayRows = false;
+    var i, row, iid, start, sport, title, etype, league, rawChannels, channels, j, entry, chObj, chName, qualifier;
+
+    for (i = 0; i < rows.length; i++) {
+      row = rows[i];
+      if (!row || typeof row !== 'object') continue;
+      start = row.date_time;
+      if (typeof start === 'string' && start.indexOf(date + ' ') === 0) {
+        matchedDayRows = true;
+      }
+      iid = row.id;
+      if ((typeof iid !== 'number' && typeof iid !== 'string') || seen[String(iid)]) continue;
+      sport = cleanLabel(row.sport_name, 50);
+      title = cleanLabel(row.name, 180);
+      if (!sport || !title) continue;
+      if (typeof start !== 'string' || !timeRe.test(start)) continue;
+      etype = row.event_type_name;
+      if (asciiFold(sport) === 'programlar' || (etype !== 'match' && etype !== 'commentary')) continue;
+      if (etype === 'commentary' && COMMENTARY_NOISE_RE.test(asciiFold(title))) continue;
+
+      league = cleanLabel(row.league_name, 180);
+      channels = [];
+      rawChannels = Array.isArray(row.channels) ? row.channels : [];
+      for (j = 0; j < rawChannels.length; j++) {
+        entry = rawChannels[j];
+        chObj = null;
+        if (entry && typeof entry === 'object') {
+          chObj = entry;
+        } else if (typeof entry === 'number' || typeof entry === 'string') {
+          chObj = channelMap[String(entry)] || channelMap[entry] || null;
+        }
+        if (!chObj || typeof chObj !== 'object') continue;
+        if (chObj.active === 0 || chObj.active === '0' || chObj.active === false) continue;
+        chName = cleanLabel(chObj.name, 100);
+        if (!chName || channelKey(chName) === 'yayinyok') continue;
+        if (channels.indexOf(chName) === -1) channels.push(chName);
+      }
+      if (channels.length === 0) continue;
+
+      qualifier = cleanLabel(row.post_fix, 90);
+      if (qualifier && title.indexOf(qualifier) === -1) {
+        title = title + ' \u00b7 ' + qualifier;
+      }
+      seen[String(iid)] = 1;
+      events.push({
+        id: String(iid),
+        title: title,
+        sport: sport,
+        league: league,
+        time: start.slice(11, 16),
+        featured: row.featured === 1 || row.featured === '1' || row.featured === true,
+        channels: channels
+      });
+    }
+
+    if (rows.length > 0 && !matchedDayRows) {
+      throw new Error('Spor yayın rehberi seçilen gün için doğrulanamadı.');
+    }
+
+    events.sort(function (a, b) {
+      if (a.time < b.time) return -1;
+      if (a.time > b.time) return 1;
+      if (a.id < b.id) return -1;
+      if (a.id > b.id) return 1;
+      return 0;
+    });
+    return events;
+  }
+
+  function matchSportsChannels(events, liveItems) {
+    var wanted = {};
+    var i, j, ev, label, k;
+    var evList = Array.isArray(events) ? events : [];
+    for (i = 0; i < evList.length; i++) {
+      ev = evList[i];
+      if (!ev || !Array.isArray(ev.channels)) continue;
+      for (j = 0; j < ev.channels.length; j++) {
+        k = channelKey(ev.channels[j]);
+        if (k) wanted[k] = 1;
+      }
+    }
+
+    var bestByKey = {};
+    var items = Array.isArray(liveItems) ? liveItems : [];
+    var it, text, quality, regionPref, score;
+    for (i = 0; i < items.length; i++) {
+      it = items[i];
+      if (!it || !it.id || !it.name) continue;
+      k = channelKey(it.name);
+      if (!k || !wanted[k]) continue;
+      text = asciiFold(it.name);
+      quality = /\b(?:4k|uhd)\b/.test(text) ? 4 : (/\b(?:fhd|1080p)\b/.test(text) ? 3 : (/\b(?:hd|720p)\b/.test(text) ? 2 : 1));
+      regionPref = /^(?:tr|en)\s*[:|\-]/.test(text) ? 1 : 0;
+      score = quality * 10 + regionPref;
+      if (!bestByKey[k] || score > bestByKey[k].score) {
+        bestByKey[k] = {
+          score: score,
+          item: { id: it.id, kind: 'live', name: it.name }
+        };
+      }
+    }
+
+    var out = {};
+    for (i = 0; i < evList.length; i++) {
+      ev = evList[i];
+      if (!ev || !Array.isArray(ev.channels)) continue;
+      for (j = 0; j < ev.channels.length; j++) {
+        label = ev.channels[j];
+        k = channelKey(label);
+        if (k && bestByKey[k]) {
+          out[label] = bestByKey[k].item;
+        }
+      }
+    }
+    return out;
+  }
+
   function getDemoCatalog() {
     return DEMO_CATALOG.slice();
   }
@@ -273,7 +511,11 @@
     getDemoCatalog: getDemoCatalog,
     normalizeBaseHost: normalizeBaseHost,
     buildXtreamApiUrl: buildXtreamApiUrl,
-    normalizeXtreamStreams: normalizeXtreamStreams
+    normalizeXtreamStreams: normalizeXtreamStreams,
+    channelKey: channelKey,
+    getTurkeyDateIso: getTurkeyDateIso,
+    parseSporekrani: parseSporekrani,
+    matchSportsChannels: matchSportsChannels
   };
 
   root.MavieM3U = api;

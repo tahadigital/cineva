@@ -34,6 +34,9 @@
     searchQuery: '',
     sportsGuide: null,
     sportsLoading: false,
+    sportsError: '',
+    sportsFilter: 'all',
+    sportsFetchedAt: 0,
     activeSessionId: null,
     sourceLabel: 'Açık Sinema (Demo)',
     m3uUrl: '',
@@ -433,11 +436,12 @@
       ? '<span class="tv-card-badge live">CANLI</span>'
       : (item.rating > 0 ? '<span class="tv-card-badge">&#9733; ' + Number(item.rating).toFixed(1) + '</span>' : '');
     var meta = (item.year ? item.year + ' · ' : '') + (item.categoryName || 'Mavie');
+    var kindClass = item.kind === 'live' ? ' tv-card-live' : '';
 
-    return '<button type="button" class="tv-card ' + (extraClass || '') + '" data-tv-focusable="true" data-action="open-item" data-id="' + esc(item.id) + '">'
+    return '<button type="button" class="tv-card' + kindClass + (extraClass ? ' ' + extraClass : '') + '" data-tv-focusable="true" data-action="open-item" data-id="' + esc(item.id) + '">'
       + '<div class="tv-card-poster">'
       + '<div class="tv-card-fallback">' + esc(item.name) + '</div>'
-      + (img ? '<img src="' + esc(img) + '" alt="" data-tv-poster="1">' : '')
+      + (img ? '<img src="' + esc(img) + '" alt="" decoding="async" data-tv-poster="1">' : '')
       + badge
       + (pct > 2 ? '<div class="tv-card-progress"><div class="tv-card-progress-fill" style="width:' + pct + '%"></div></div>' : '')
       + '</div>'
@@ -461,17 +465,31 @@
       + '</section>';
   }
 
+  function pickHeroItem(liveList, vodList, seriesList) {
+    var i;
+    for (i = 0; i < vodList.length; i++) {
+      if (posterUrl(vodList[i])) return vodList[i];
+    }
+    for (i = 0; i < seriesList.length; i++) {
+      if (posterUrl(seriesList[i])) return seriesList[i];
+    }
+    if (liveList.length > 0) return liveList[0];
+    if (state.items.length > 0) return state.items[0];
+    return root.MavieM3U.getDemoCatalog()[0];
+  }
+
   function renderHome() {
-    var hero = state.items[0] || root.MavieM3U.getDemoCatalog()[0];
-    var heroImg = posterUrl(hero);
     var liveList = getItemsByKind('live');
     var vodList = getItemsByKind('vod');
     var seriesList = getItemsByKind('series');
+    var hero = pickHeroItem(liveList, vodList, seriesList);
+    var heroImg = posterUrl(hero);
     var favList = state.items.filter(isFavorite);
     var contList = state.mode === 'companion' ? state.continueWatching : buildStandaloneContinue();
+    var isLiveHero = hero && hero.kind === 'live';
 
     var html = '<section class="tv-hero">'
-      + (heroImg ? '<div class="tv-hero-bg" style="background-image:url(\'' + esc(heroImg) + '\')"></div>' : '')
+      + (heroImg && !isLiveHero ? '<div class="tv-hero-bg" style="background-image:url(\'' + esc(heroImg) + '\')"></div>' : '')
       + '<div class="tv-hero-shade"></div>'
       + '<div class="tv-hero-body">'
       + '<span class="tv-hero-kicker">' + (state.mode === 'companion' ? 'EV SUNUCUSU · ÖNE ÇIKAN' : 'MAVIE TV · ÖNE ÇIKAN') + '</span>'
@@ -482,7 +500,9 @@
       + '<button type="button" class="tv-btn tv-btn-primary" data-tv-focusable="true" data-action="play-item" data-id="' + esc(hero.id) + '">&#9654; Hemen İzle</button>'
       + '<button type="button" class="tv-btn tv-btn-secondary" data-tv-focusable="true" data-action="detail-item" data-id="' + esc(hero.id) + '">Ayrıntılar</button>'
       + '<button type="button" class="tv-btn tv-btn-secondary" data-tv-focusable="true" data-action="go-route" data-route="settings">QR / Liste Bağla</button>'
-      + '</div></div></section>';
+      + '</div></div>'
+      + (heroImg ? '<div class="tv-hero-emblem' + (isLiveHero ? '' : ' is-poster') + '"><img src="' + esc(heroImg) + '" alt="" decoding="async" data-tv-poster="1"></div>' : '')
+      + '</section>';
 
     html += renderRailHtml('İzlemeye Devam Et', contList);
     html += renderRailHtml('Canlı TV Kanalları', liveList);
@@ -524,30 +544,57 @@
     return '<div class="tv-chips">' + chips.join('') + '</div><div class="tv-grid">' + cards.join('') + '</div>';
   }
 
+  function findSportMatch(ev, channels) {
+    var list = ev && Array.isArray(ev.channels) ? ev.channels : [];
+    var cMap = channels || {};
+    var j, chName;
+    for (j = 0; j < list.length; j++) {
+      chName = list[j];
+      if (chName && cMap[chName]) {
+        return { label: chName, item: cMap[chName] };
+      }
+    }
+    return { label: list[0] || '', item: null };
+  }
+
   function renderSports() {
     if (state.sportsLoading) {
       return '<div class="tv-loading-box"><div class="tv-spinner"></div><p>Spor Ekranı maç takvimi yükleniyor…</p></div>';
     }
     var guide = state.sportsGuide;
     if (!guide || !Array.isArray(guide.events) || guide.events.length === 0) {
+      var errMsg = state.sportsError
+        ? state.sportsError
+        : 'Bugün için canlı maç veya spor yayını bulunamadı. Tekrar yenileyebilirsiniz.';
       return '<div class="tv-empty"><h2>Spor Ekranı</h2>'
-        + '<p>Günün canlı maç ve yarış takvimini görmek için Ev Sunucusuna bağlanın veya yenileyin.</p>'
+        + '<p>' + esc(errMsg) + '</p>'
         + '<button type="button" class="tv-btn tv-btn-primary" data-tv-focusable="true" data-action="refresh-sports">Takvimi Yenile</button>'
-        + '<button type="button" class="tv-btn tv-btn-secondary" data-tv-focusable="true" data-action="go-route" data-route="settings">Ev Sunucusu Bağla</button></div>';
+        + '<button type="button" class="tv-btn tv-btn-secondary" data-tv-focusable="true" data-action="go-route" data-route="settings">Ayarlar / Liste Bağla</button></div>';
     }
 
     var channels = guide.channels || {};
-    var rows = [];
-    var i, ev, firstCh, match, chBadge;
-    for (i = 0; i < Math.min(guide.events.length, 40); i++) {
-      ev = guide.events[i];
-      firstCh = (ev.channels && ev.channels[0]) || '';
-      match = firstCh && channels[firstCh] ? channels[firstCh] : null;
-      chBadge = match
-        ? '<span class="tv-sport-channel">&#9654; ' + esc(firstCh) + '</span>'
-        : '<span class="tv-sport-channel">' + esc(firstCh || 'Yayın Bilgisi') + '</span>';
+    var allEvents = guide.events;
+    var playableEvents = [];
+    var i, ev, found;
+    for (i = 0; i < allEvents.length; i++) {
+      found = findSportMatch(allEvents[i], channels);
+      if (found.item) playableEvents.push(allEvents[i]);
+    }
 
-      rows.push('<button type="button" class="tv-sport-row" data-tv-focusable="true" data-action="' + (match ? 'play-sport' : 'noop-sport') + '" data-id="' + esc(match ? match.id : '') + '" data-ch="' + esc(firstCh) + '">'
+    var filterMode = state.sportsFilter === 'playable' && playableEvents.length > 0 ? 'playable' : 'all';
+    var visible = filterMode === 'playable' ? playableEvents : allEvents;
+    var rows = [];
+    var match, chLabel, chBadge;
+    for (i = 0; i < Math.min(visible.length, 60); i++) {
+      ev = visible[i];
+      found = findSportMatch(ev, channels);
+      chLabel = found.label;
+      match = found.item;
+      chBadge = match
+        ? '<span class="tv-sport-channel playable">&#9654; ' + esc(chLabel) + '</span>'
+        : '<span class="tv-sport-channel">' + esc(chLabel || 'Yayın Bilgisi') + '</span>';
+
+      rows.push('<button type="button" class="tv-sport-row" data-tv-focusable="true" data-action="' + (match ? 'play-sport' : 'noop-sport') + '" data-id="' + esc(match ? match.id : '') + '" data-ch="' + esc(chLabel) + '">'
         + '<div class="tv-sport-time">' + esc(ev.time || '--:--') + '</div>'
         + '<div class="tv-sport-main">'
         + '<div class="tv-sport-league">' + esc((ev.sport || '') + (ev.league ? ' · ' + ev.league : '')) + '</div>'
@@ -556,8 +603,17 @@
         + chBadge
         + '</button>');
     }
-    return '<div class="tv-section-head"><h2 class="tv-section-title">Bugünün Maçları</h2>'
-      + '<button type="button" class="tv-btn tv-btn-secondary tv-btn-small" data-tv-focusable="true" data-action="refresh-sports">Yenile</button></div>'
+
+    var summaryText = allEvents.length + ' maç' + (playableEvents.length > 0 ? ' · ' + playableEvents.length + ' listenizde eşleşti' : '');
+    var chipsHtml = '<div class="tv-chips">'
+      + '<button type="button" class="tv-chip' + (filterMode === 'all' ? ' active' : '') + '" data-tv-focusable="true" data-action="filter-sports" data-filter="all">Tümü (' + allEvents.length + ')</button>'
+      + '<button type="button" class="tv-chip' + (filterMode === 'playable' ? ' active' : '') + '" data-tv-focusable="true" data-action="filter-sports" data-filter="playable">İzlenebilir (' + playableEvents.length + ')</button>'
+      + '<button type="button" class="tv-chip" data-tv-focusable="true" data-action="refresh-sports">&#8635; Yenile</button>'
+      + '</div>';
+
+    return '<div class="tv-section-head"><h2 class="tv-section-title">Bugünün Maçları' + (guide.date ? ' (' + esc(guide.date) + ')' : '') + '</h2>'
+      + '<span class="tv-section-count">' + esc(summaryText) + '</span></div>'
+      + chipsHtml
       + '<div class="tv-sports-list">' + rows.join('') + '</div>';
   }
 
@@ -653,7 +709,7 @@
       + '<div class="tv-field-row"><input id="tvXtreamUser" type="text" class="tv-input" value="' + esc(state.xtreamUser) + '" placeholder="Kullanıcı adı" data-tv-focusable="true" style="margin-right:10px;"><input id="tvXtreamPass" type="password" class="tv-input" value="" placeholder="Şifre" data-tv-focusable="true"></div>'
       + '<div class="tv-btn-row"><button type="button" class="tv-btn tv-btn-primary tv-btn-small" data-tv-focusable="true" data-action="load-xtream">Xtream Yükle</button></div>'
       + '<ul class="tv-info-list" style="margin-top:16px;">'
-      + '<li><strong>Platform:</strong> ' + esc(plat.label) + '</li>'
+      + '<li><strong>Platform:</strong> ' + esc(plat.label) + ' (' + esc((root.innerWidth || 0) + '×' + (root.innerHeight || 0)) + ')</li>'
       + '<li><strong>Oynatıcı Motoru:</strong> ' + esc(engineName) + '</li>'
       + '<li><strong>Çalışma Modu:</strong> ' + (state.mode === 'companion' ? 'Ev Sunucusu (Companion)' : 'Bağımsız (Standalone)') + '</li>'
       + '<li><strong>Yasal Not:</strong> Mavie tamamen ücretsiz, hesapsız kişisel bir oynatıcıdır; telifli yayın barındırmaz.</li>'
@@ -721,20 +777,59 @@
     }
   }
 
+  function fetchStandaloneSportsGuide() {
+    var m3uMod = root.MavieM3U;
+    var dayIso = m3uMod && typeof m3uMod.getTurkeyDateIso === 'function'
+      ? m3uMod.getTurkeyDateIso()
+      : new Date().toISOString().slice(0, 10);
+    var url = 'https://www.sporekrani.com/home/day/' + dayIso;
+    return httpText(url).then(function (html) {
+      var events = m3uMod.parseSporekrani(html, dayIso);
+      var liveItems = getItemsByKind('live');
+      var matched = m3uMod.matchSportsChannels(events, liveItems);
+      return {
+        date: dayIso,
+        source: url,
+        sourceType: 'sporekrani',
+        events: events,
+        channels: matched
+      };
+    });
+  }
+
   function fetchSportsGuide(force) {
-    if (state.mode !== 'companion' || !apiBase()) {
-      state.sportsGuide = null;
+    var now = Date.now();
+    if (!force && state.sportsGuide && (now - state.sportsFetchedAt) < 300000) {
+      // Refresh local channel matches in case playlist changed without re-fetching
+      if (state.mode !== 'companion' && root.MavieM3U && typeof root.MavieM3U.matchSportsChannels === 'function') {
+        state.sportsGuide.channels = root.MavieM3U.matchSportsChannels(state.sportsGuide.events || [], getItemsByKind('live'));
+      }
       renderView('content');
       return;
     }
+
     state.sportsLoading = true;
+    state.sportsError = '';
     renderView();
-    httpJson(apiBase() + '/api/sports' + (force ? '?refresh=1' : '')).then(function (guide) {
+
+    var req;
+    if (state.mode === 'companion' && apiBase()) {
+      req = httpJson(apiBase() + '/api/sports' + (force ? '?refresh=1' : '')).catch(function () {
+        return fetchStandaloneSportsGuide();
+      });
+    } else {
+      req = fetchStandaloneSportsGuide();
+    }
+
+    req.then(function (guide) {
       state.sportsGuide = guide;
+      state.sportsFetchedAt = Date.now();
+      state.sportsError = '';
       state.sportsLoading = false;
       if (state.route === 'sports') renderView('content');
-    }).catch(function () {
+    }).catch(function (err) {
       state.sportsLoading = false;
+      state.sportsError = 'Spor Ekranı verisi alınamadı: ' + (err && err.message ? err.message : 'Bağlantı hatası');
       if (state.route === 'sports') renderView('content');
     });
   }
@@ -742,8 +837,12 @@
   function navigate(route, focusTarget) {
     state.route = ROUTE_TITLES[route] ? route : 'home';
     state.activeCategory = '';
-    if (state.route === 'sports' && !state.sportsGuide && !state.sportsLoading) {
-      fetchSportsGuide(false);
+    if (state.route === 'sports') {
+      if (!state.sportsLoading) {
+        fetchSportsGuide(false);
+      } else {
+        renderView(focusTarget || 'content');
+      }
     } else {
       renderView(focusTarget || 'content');
     }
@@ -895,6 +994,9 @@
           renderView('content');
         } else if (action === 'refresh-sports') {
           fetchSportsGuide(true);
+        } else if (action === 'filter-sports') {
+          state.sportsFilter = node.getAttribute('data-filter') || 'all';
+          renderView('content');
         } else if (action === 'kb-char') {
           state.searchQuery += node.getAttribute('data-ch') || '';
           renderView();
@@ -935,6 +1037,8 @@
             state.mode = 'standalone';
             state.m3uUrl = m3uUrl;
             state.items = parsed.items;
+            state.sportsGuide = null;
+            state.sportsFetchedAt = 0;
             state.sourceLabel = 'M3U (' + parsed.items.length + ' yayın)';
             savePersisted();
             showToast(parsed.items.length + ' içerik yüklendi!', false);
@@ -968,6 +1072,8 @@
             state.xtreamHost = host;
             state.xtreamUser = user;
             state.items = combined;
+            state.sportsGuide = null;
+            state.sportsFetchedAt = 0;
             state.sourceLabel = 'Xtream (' + combined.length + ' içerik)';
             savePersisted();
             showToast(combined.length + ' Xtream içeriği yüklendi!', false);

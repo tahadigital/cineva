@@ -33,12 +33,14 @@ python3 "${REPO_ROOT}/tv/build_tv_packages.py"
 
 echo "[2/5] Samsung TV'ye bağlanılıyor (${TV_IP}:26101)..."
 sdb connect "${TV_IP}"
-DEVICE_ID="$(sdb devices | awk '/device/ {print $1; exit}')"
+DEVICE_ID="$(sdb devices | awk '$2 == "device" {print $1; exit}')"
+DEVICE_NAME="$(sdb devices | awk '$2 == "device" {print $3; exit}')"
 if [[ -z "${DEVICE_ID}" ]]; then
   echo "[HATA] TV bağlantısı kurulamadı. Developer Mode, Host PC IP ve aynı Wi-Fi ağını kontrol edin."
   exit 1
 fi
-echo "      Bağlı cihaz: ${DEVICE_ID}"
+TARGET_NAME="${DEVICE_NAME:-${DEVICE_ID}}"
+echo "      Bağlı cihaz: ${DEVICE_ID} (${TARGET_NAME})"
 
 DUID="$(sdb -s "${DEVICE_ID}" shell 0 getduid 2>/dev/null | tr -d '\r\n' || true)"
 if [[ -n "${DUID}" ]]; then
@@ -60,9 +62,9 @@ else
 fi
 
 echo "[4/5] Eski geliştirici sürümü varsa temizleniyor..."
-tizen uninstall -p MavieTV001.Mavie -t "${DEVICE_ID}" >/dev/null 2>&1 || true
+tizen uninstall -p MavieTV001.Mavie -t "${TARGET_NAME}" >/dev/null 2>&1 || true
 
 echo "[5/5] Mavie TV'ye yükleniyor..."
-tizen install -n "${SIGNED_WGT}" -t "${DEVICE_ID}"
+tizen install -n "${SIGNED_WGT}" -t "${TARGET_NAME}"
 echo ""
 echo "[TAMAM] Mavie Samsung TV'nize yüklendi! TV'de Apps ekranından Mavie'yi açabilirsiniz."

@@ -195,6 +195,62 @@ test('MavieM3U parses M3U playlists and ships open-license Demo Catalog', () => 
   assert.equal(parsed.items[1].kind, 'vod');
   assert.equal(parsed.items[1].name, 'Ornek Film, 2024');
   assert.equal(parsed.items[2].kind, 'series');
+
+  // Standalone Spor Ekranı parser & channel matcher
+  const fakeState = {
+    common: {
+      eventChannels: {
+        '10': { id: 10, name: 'beIN Sports 1', active: 1 },
+        '11': { id: 11, name: 'Yayın Yok', active: 1 },
+        '12': { id: 12, name: 'TRT Spor', active: 1 },
+      },
+      eventRows: [
+        {
+          id: 501,
+          date_time: '2026-12-02 20:00:00',
+          sport_name: 'Futbol',
+          league_name: 'Süper Lig',
+          name: 'Galatasaray - Fenerbahçe',
+          event_type_name: 'match',
+          featured: 1,
+          channels: [10, 11],
+        },
+        {
+          id: 502,
+          date_time: '2026-12-02 18:30:00',
+          sport_name: 'Basketbol',
+          league_name: 'EuroLeague',
+          name: 'Anadolu Efes - Real Madrid',
+          event_type_name: 'match',
+          featured: 0,
+          channels: [12],
+        },
+        {
+          id: 503,
+          date_time: '2026-12-02 19:00:00',
+          sport_name: 'Programlar',
+          league_name: 'Stüdyo',
+          name: 'Maç Önü',
+          event_type_name: 'commentary',
+          channels: [12],
+        },
+      ],
+    },
+  };
+  const fakeHtml = '<html><script>window.__INITIAL_STATE__=' + JSON.stringify(fakeState) + ';</script></html>';
+  const sportEvents = m3u.parseSporekrani(fakeHtml, '2026-12-02');
+  assert.equal(sportEvents.length, 2);
+  assert.equal(sportEvents[0].time, '18:30');
+  assert.equal(sportEvents[1].title, 'Galatasaray - Fenerbahçe');
+  assert.deepEqual(sportEvents[1].channels, ['beIN Sports 1']);
+
+  const matched = m3u.matchSportsChannels(sportEvents, [
+    { id: 'live:1', name: 'TR | beIN Sport 1 HD', kind: 'live' },
+    { id: 'live:2', name: 'TR: beIN Sports 1 FHD', kind: 'live' },
+    { id: 'live:3', name: 'TRT Spor HD', kind: 'live' },
+  ]);
+  assert.equal(matched['beIN Sports 1'].id, 'live:2', 'Should prefer FHD over HD');
+  assert.equal(matched['TRT Spor'].id, 'live:3');
 });
 
 test('MavieSpatial handles 2D D-Pad scoring and Tizen/webOS Back stack + Exit flow', () => {
