@@ -40,6 +40,8 @@ class MavieRepository internal constructor(
     private val credentials: AccountStore,
     val discoveryUpdates: StateFlow<Long>,
     private val discoverySnapshot: () -> JSONObject,
+    private val discoveryFileStamp: (() -> String)? = null,
+    private val triggerDiscoveryRefresh: (() -> Unit)? = null,
     private val client: OkHttpClient = MavieBaseHttpClient,
     private val streamClient: OkHttpClient = MavieStreamHttpClient,
     private val jsonParser: (InputStream) -> Any = ::readProviderJson,
@@ -54,6 +56,8 @@ class MavieRepository internal constructor(
         credentials = credentials,
         discoveryUpdates = discoveryFeed.updates,
         discoverySnapshot = { discoveryFeed.snapshot() },
+        discoveryFileStamp = { discoveryFeed.fileStamp() },
+        triggerDiscoveryRefresh = { discoveryFeed.triggerRefreshIfNeeded() },
         onClose = {
             discoveryFeed.close()
             database.close()
@@ -84,6 +88,7 @@ class MavieRepository internal constructor(
         val accountId: String,
         val profileId: String,
         val isKids: Boolean,
+        val ageLimit: Int,
         val catalogVersion: Long,
         val historyVersion: Long,
         val discoveryUpdatedTick: Long,
@@ -505,7 +510,8 @@ class MavieRepository internal constructor(
     suspend fun categories(kind: MediaKind): List<Category> = withContext(Dispatchers.IO) {
         val account = saved(); ensureCatalog(account, kind)
         val cats = database.categories(account.info.id, kind)
-        if (database.activeProfile().isKids) cats.filterNot { AdultContentFilter.isAdult(it.name, it.name) } else cats
+        val prof = database.activeProfile()
+        if (AdultContentFilter.isRestricted(prof)) cats.filter { AdultContentFilter.isAllowed(it.name, it.name, "", prof.ageLimit, prof.isKids) } else cats
     }
 
     suspend fun catalog(kind: MediaKind, query: String = "", categoryId: String? = null, page: Int = 0, pageSize: Int = 60, onlyFavorites: Boolean = false): CatalogPage = withContext(Dispatchers.IO) {
@@ -515,9 +521,9 @@ class MavieRepository internal constructor(
         if (query.isNotBlank()) { where += "i.search LIKE ? ESCAPE '\\'"; args += "%" + fold(query.trim()).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" }
         if (onlyFavorites) where += "f.item_id IS NOT NULL"
         val condition = where.joinToString(" AND "); val size = pageSize.coerceIn(1, 200); val currentPage = page.coerceIn(0, 1_000_000)
-        val isKids = database.activeProfile().isKids
-        if (isKids) {
-            return@withContext database.kidsCatalogPage(account.info.id, kind, condition, args, currentPage, size)
+        val prof = database.activeProfile()
+        if (AdultContentFilter.isRestricted(prof)) {
+            return@withContext database.kidsCatalogPage(account.info.id, kind, condition, args, currentPage, size, prof.ageLimit, prof.isKids)
         }
         val total = database.count(account.info.id, condition, args)
         val rows = database.items(account.info.id, condition, args, limit = size, offset = currentPage * size)
@@ -531,7 +537,9 @@ class MavieRepository internal constructor(
         database.liveChannelNames(account.info.id)
     }
     suspend fun favorites(kind: MediaKind? = null): List<MediaItem> = withContext(Dispatchers.IO) {
-        database.items(saved().info.id, "f.item_id IS NOT NULL" + (if (kind != null) " AND i.kind=?" else ""), if (kind != null) listOf(kind.key) else emptyList(), order = "f.created_at DESC", limit = 20000)
+        val prof = database.activeProfile()
+        val rows = database.items(saved().info.id, "f.item_id IS NOT NULL" + (if (kind != null) " AND i.kind=?" else ""), if (kind != null) listOf(kind.key) else emptyList(), order = "f.created_at DESC", limit = 20000)
+        if (AdultContentFilter.isRestricted(prof)) rows.filter { AdultContentFilter.isAllowed(it.name, it.categoryName, it.genres, prof.ageLimit, prof.isKids) } else rows
     }
     suspend fun home(): HomeSections = withContext(Dispatchers.IO) {
         val operationContext = currentCoroutineContext()
@@ -540,36 +548,103 @@ class MavieRepository internal constructor(
         val account = saved(); ensureCatalog(account, MediaKind.VOD); ensureCatalog(account, MediaKind.SERIES)
         val profile = database.activeProfile()
         val isKids = profile.isKids
-        val feed = discoverySnapshot()
+        val ageLimit = profile.ageLimit
+        val isRestricted = AdultContentFilter.isRestricted(profile)
+        fun itemAllowed(item: MediaItem) = !isRestricted || AdultContentFilter.isAllowed(item.name, item.categoryName, item.genres, ageLimit, isKids)
         val day = LocalDate.now(IstanbulZone)
-        val cacheKey = DiscoveryCacheKey(
-            accountId = account.info.id,
-            profileId = profile.id,
-            isKids = isKids,
-            catalogVersion = catalogVersion.get(),
-            historyVersion = historyVersion.get(),
-            discoveryUpdatedTick = discoveryUpdates.value,
-            feedUpdatedAt = feed.optDouble("updatedAt", 0.0),
-            day = day,
-        )
         val cached = cachedDiscovery
-        val discovery = if (cached != null && cached.first == cacheKey) {
-            cached.second
-        } else {
-            val allCatalog = buildList {
-                var offset = 0
-                do {
-                    checkCancelled()
-                    val rows = database.slimItems(account.info.id, "i.kind IN ('vod','series')", limit = 20000, offset = offset, checkCancelled = checkCancelled)
-                    addAll(if (isKids) rows.filterNot { AdultContentFilter.isAdult(it.name, it.categoryName) } else rows)
-                    offset += rows.size
-                } while (rows.size == 20000)
+        val vodStamp = database.cache(account.info.id, "catalog:vod")?.second ?: 0L
+        val seriesStamp = database.cache(account.info.id, "catalog:series")?.second ?: 0L
+        val historySig = database.historySignature(account.info.id)
+        val canPersistDiscovery = historySig.isNotEmpty() && (vodStamp > 0L || seriesStamp > 0L)
+        val canReadPersisted = canPersistDiscovery && (
+            cached == null ||
+                cached.first.profileId != profile.id ||
+                cached.first.accountId != account.info.id
+            )
+        val persistedKey = "discovery_home:${profile.id}"
+        fun buildPersistedSig(feedToken: String): String = listOf(
+            "v3",
+            account.info.id,
+            profile.id,
+            if (isKids) "kids" else "std",
+            ageLimit.toString(),
+            vodStamp.toString(),
+            seriesStamp.toString(),
+            historySig,
+            feedToken,
+            day.toString(),
+        ).joinToString("|")
+
+        val fastFileStamp = discoveryFileStamp?.invoke()
+        val fastRestored = if (canReadPersisted && fastFileStamp != null) {
+            loadPersistedDiscovery(account.info.id, persistedKey, buildPersistedSig(fastFileStamp), checkCancelled)?.also {
+                triggerDiscoveryRefresh?.invoke()
             }
-            checkCancelled()
-            val history = database.slimItems(account.info.id, "p.item_id IS NOT NULL OR f.item_id IS NOT NULL", limit = 20000, checkCancelled = checkCancelled)
-            checkCancelled()
-            buildDiscovery(allCatalog, history, feed, today = day, checkCancelled = checkCancelled).also {
-                cachedDiscovery = cacheKey to it
+        } else {
+            null
+        }
+        val discovery = if (fastRestored != null) {
+            val fastCacheKey = DiscoveryCacheKey(
+                accountId = account.info.id,
+                profileId = profile.id,
+                isKids = isKids,
+                ageLimit = ageLimit,
+                catalogVersion = catalogVersion.get(),
+                historyVersion = historyVersion.get(),
+                discoveryUpdatedTick = discoveryUpdates.value,
+                feedUpdatedAt = fastRestored.updatedAt / 1000.0,
+                day = day,
+            )
+            cachedDiscovery = fastCacheKey to fastRestored
+            fastRestored
+        } else {
+            val feed = discoverySnapshot()
+            val cacheKey = DiscoveryCacheKey(
+                accountId = account.info.id,
+                profileId = profile.id,
+                isKids = isKids,
+                ageLimit = ageLimit,
+                catalogVersion = catalogVersion.get(),
+                historyVersion = historyVersion.get(),
+                discoveryUpdatedTick = discoveryUpdates.value,
+                feedUpdatedAt = feed.optDouble("updatedAt", 0.0),
+                day = day,
+            )
+            if (cached != null && cached.first == cacheKey) {
+                cached.second
+            } else {
+                val feedToken = discoveryFileStamp?.invoke() ?: feed.optDouble("updatedAt", 0.0).toString()
+                val persistedSig = if (canPersistDiscovery) buildPersistedSig(feedToken) else ""
+                val restored = if (canReadPersisted) {
+                    loadPersistedDiscovery(account.info.id, persistedKey, persistedSig, checkCancelled)
+                } else {
+                    null
+                }
+                if (restored != null) {
+                    cachedDiscovery = cacheKey to restored
+                    restored
+                } else {
+                    val allCatalog = buildList {
+                        var offset = 0
+                        do {
+                            checkCancelled()
+                            val rows = database.slimItems(account.info.id, "i.kind IN ('vod','series')", limit = 20000, offset = offset, checkCancelled = checkCancelled)
+                            addAll(if (isRestricted) rows.filter(::itemAllowed) else rows)
+                            offset += rows.size
+                        } while (rows.size == 20000)
+                    }
+                    checkCancelled()
+                    val history = database.slimItems(account.info.id, "p.item_id IS NOT NULL OR f.item_id IS NOT NULL", limit = 20000, checkCancelled = checkCancelled)
+                    checkCancelled()
+                    buildDiscovery(allCatalog, history, feed, today = day, checkCancelled = checkCancelled).also { built ->
+                        cachedDiscovery = cacheKey to built
+                        if (canPersistDiscovery) {
+                            val saveToken = discoveryFileStamp?.invoke() ?: feed.optDouble("updatedAt", 0.0).toString()
+                            savePersistedDiscovery(account.info.id, persistedKey, buildPersistedSig(saveToken), built)
+                        }
+                    }
+                }
             }
         }
         checkCancelled()
@@ -578,7 +653,7 @@ class MavieRepository internal constructor(
         val seenSeries = mutableSetOf<String>()
         for (row in watched) {
             checkCancelled()
-            if (isKids && AdultContentFilter.isAdult(row.name, row.categoryName)) continue
+            if (!itemAllowed(row)) continue
             var item = row
             if (item.kind == MediaKind.EPISODE) {
                 val parent = item.parentId
@@ -597,19 +672,99 @@ class MavieRepository internal constructor(
             continuing.add(item)
             if (continuing.size == 20) break
         }
-        val favs = database.slimItems(account.info.id, "f.item_id IS NOT NULL", order = "f.created_at DESC", limit = if (isKids) 100 else 24, checkCancelled = checkCancelled)
-            .let { list -> if (isKids) list.filterNot { AdultContentFilter.isAdult(it.name, it.categoryName) }.take(24) else list }
-        val movies = if (isKids) {
-            database.kidsCatalogPage(account.info.id, MediaKind.VOD, "i.kind=?", listOf("vod"), 0, 30).items
+        val favs = database.slimItems(account.info.id, "f.item_id IS NOT NULL", order = "f.created_at DESC", limit = if (isRestricted) 100 else 24, checkCancelled = checkCancelled)
+            .let { list -> if (isRestricted) list.filter(::itemAllowed).take(24) else list }
+        val movies = if (isRestricted) {
+            database.kidsCatalogPage(account.info.id, MediaKind.VOD, "i.kind=?", listOf("vod"), 0, 30, ageLimit, isKids).items
         } else {
             database.slimItems(account.info.id, "i.kind='vod'", limit = 30, checkCancelled = checkCancelled)
         }
-        val seriesList = if (isKids) {
-            database.kidsCatalogPage(account.info.id, MediaKind.SERIES, "i.kind=?", listOf("series"), 0, 30).items
+        val seriesList = if (isRestricted) {
+            database.kidsCatalogPage(account.info.id, MediaKind.SERIES, "i.kind=?", listOf("series"), 0, 30, ageLimit, isKids).items
         } else {
             database.slimItems(account.info.id, "i.kind='series'", limit = 30, checkCancelled = checkCancelled)
         }
         HomeSections(continuing, favs, movies, seriesList, discovery)
+    }
+
+    private fun loadPersistedDiscovery(
+        accountId: String,
+        cacheKey: String,
+        expectedSig: String,
+        checkCancelled: () -> Unit,
+    ): DiscoveryResult? {
+        val raw = database.cache(accountId, cacheKey)?.first ?: return null
+        return runCatching {
+            checkCancelled()
+            val root = JSONObject(raw)
+            if (root.optString("sig") != expectedSig) return null
+            val showcaseArr = root.optJSONArray("showcaseIds") ?: JSONArray()
+            val shelvesArr = root.optJSONArray("shelves") ?: JSONArray()
+            val allIds = LinkedHashSet<String>()
+            val showcaseIds = ArrayList<String>(showcaseArr.length())
+            for (i in 0 until showcaseArr.length()) {
+                val id = showcaseArr.optString(i)
+                if (id.isNotBlank()) {
+                    showcaseIds.add(id)
+                    allIds.add(id)
+                }
+            }
+            val shelfSpecs = ArrayList<Triple<String, Pair<String, String>, List<String>>>(shelvesArr.length())
+            for (i in 0 until shelvesArr.length()) {
+                val obj = shelvesArr.optJSONObject(i) ?: continue
+                val id = obj.optString("id")
+                val title = obj.optString("title")
+                val subtitle = obj.optString("subtitle")
+                val idsArr = obj.optJSONArray("itemIds") ?: JSONArray()
+                val ids = ArrayList<String>(idsArr.length())
+                for (j in 0 until idsArr.length()) {
+                    val itemId = idsArr.optString(j)
+                    if (itemId.isNotBlank()) {
+                        ids.add(itemId)
+                        allIds.add(itemId)
+                    }
+                }
+                shelfSpecs.add(Triple(id, title to subtitle, ids))
+            }
+            val itemsById = database.slimItemsByIds(accountId, allIds.toList(), checkCancelled)
+            if (allIds.isNotEmpty() && itemsById.isEmpty()) return null
+            val showcase = showcaseIds.mapNotNull { itemsById[it] }
+            val shelves = shelfSpecs.mapNotNull { (id, titles, ids) ->
+                val resolved = ids.mapNotNull { itemsById[it] }
+                if (resolved.isEmpty()) null else RecommendationShelf(id, titles.first, titles.second, resolved)
+            }
+            DiscoveryResult(shelves, showcase, root.optLong("updatedAt", 0L))
+        }.getOrNull()
+    }
+
+    private fun savePersistedDiscovery(
+        accountId: String,
+        cacheKey: String,
+        signature: String,
+        result: DiscoveryResult,
+    ) {
+        runCatching {
+            val showcaseArr = JSONArray()
+            for (item in result.showcase) showcaseArr.put(item.id)
+            val shelvesArr = JSONArray()
+            for (shelf in result.shelves) {
+                val idsArr = JSONArray()
+                for (item in shelf.items) idsArr.put(item.id)
+                shelvesArr.put(
+                    JSONObject()
+                        .put("id", shelf.id)
+                        .put("title", shelf.title)
+                        .put("subtitle", shelf.subtitle)
+                        .put("itemIds", idsArr),
+                )
+            }
+            val payload = JSONObject()
+                .put("sig", signature)
+                .put("updatedAt", result.updatedAt)
+                .put("showcaseIds", showcaseArr)
+                .put("shelves", shelvesArr)
+            database.putCache(accountId, cacheKey, payload.toString())
+        }
     }
 
     suspend fun detail(item: MediaItem, refresh: Boolean = false): MediaDetail = withContext(Dispatchers.IO) {
@@ -668,9 +823,10 @@ class MavieRepository internal constructor(
 
     suspend fun surpriseItem(): MediaItem = withContext(Dispatchers.IO) {
         val acc = saved(); ensureCatalog(acc, MediaKind.VOD); ensureCatalog(acc, MediaKind.SERIES)
-        val isKids = database.activeProfile().isKids
+        val prof = database.activeProfile()
+        val restricted = AdultContentFilter.isRestricted(prof)
         val candidates = database.items(acc.info.id, "i.kind IN ('vod','series')", order = "i.added DESC", limit = 80)
-            .let { list -> if (isKids) list.filterNot { AdultContentFilter.isAdult(it.name, it.categoryName) } else list }
+            .let { list -> if (restricted) list.filter { AdultContentFilter.isAllowed(it.name, it.categoryName, it.genres, prof.ageLimit, prof.isKids) } else list }
         if (candidates.isEmpty()) throw IptvException("Önerilecek içerik bulunamadı.", MavieErrorCode.EMPTY_CATALOG)
         val pool = candidates.sortedByDescending { it.rating }.take(15)
         pool[java.security.SecureRandom().nextInt(pool.size)]
@@ -678,8 +834,25 @@ class MavieRepository internal constructor(
 
     suspend fun profiles(): List<UserProfile> = withContext(Dispatchers.IO) { database.profiles() }
     suspend fun activeProfile(): UserProfile = withContext(Dispatchers.IO) { database.activeProfile() }
-    suspend fun createProfile(name: String, color: String, isKids: Boolean, pin: String): UserProfile = withContext(Dispatchers.IO) {
-        stateMutex.withLock { database.createProfile(name, color, isKids, pin) }
+    suspend fun createProfile(name: String, color: String, isKids: Boolean, pin: String, ageLimit: Int = if (isKids) 7 else 18): UserProfile = withContext(Dispatchers.IO) {
+        stateMutex.withLock { database.createProfile(name, color, isKids, pin, ageLimit) }
+    }
+    suspend fun updateProfile(
+        id: String,
+        name: String? = null,
+        color: String? = null,
+        isKids: Boolean? = null,
+        ageLimit: Int? = null,
+        currentPin: String = "",
+        newPin: String = "",
+        clearPin: Boolean = false,
+    ): UserProfile = withContext(Dispatchers.IO) {
+        stateMutex.withLock {
+            database.updateProfile(id, name, color, isKids, ageLimit, currentPin, newPin, clearPin).also {
+                historyVersion.incrementAndGet()
+                cachedDiscovery = null
+            }
+        }
     }
     suspend fun switchProfile(id: String, pin: String = ""): UserProfile = withContext(Dispatchers.IO) {
         stateMutex.withLock {
@@ -699,6 +872,10 @@ class MavieRepository internal constructor(
 
     fun streamUrl(item: MediaItem, liveHls: Boolean = false): String {
         if (item.kind == MediaKind.SERIES) throw IptvException("Oynatmak için bir dizi bölümü seç.", MavieErrorCode.PLAYBACK_INVALID_SOURCE)
+        val prof = database.activeProfile()
+        if (AdultContentFilter.isRestricted(prof) && !AdultContentFilter.isAllowed(item.name, item.categoryName, item.genres, prof.ageLimit, prof.isKids)) {
+            throw IptvException("Bu içerik ${prof.name} profilinin yaş sınırlaması (${prof.ageLimit}+) nedeniyle engellendi.", MavieErrorCode.AUTH_REJECTED)
+        }
         if (item.sourceUrl.isNotBlank()) return item.sourceUrl
         val account = savedFor(item); val settings = account.settings
         if (settings.sourceType != SourceMode.XTREAM) throw IptvException("Bu içerik için doğrudan yayın adresi bulunamadı.", MavieErrorCode.PLAYBACK_INVALID_SOURCE)

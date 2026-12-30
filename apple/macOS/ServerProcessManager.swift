@@ -338,10 +338,11 @@ public final class ServerProcessManager: ObservableObject {
                     return
                 }
                 guard !Task.isCancelled, !self.shuttingDown, self.generation == expectedGeneration else { return }
-                if attempt % 8 == 0 {
-                    self.healthDetails = "Hazırlanıyor (\(attempt / 4) sn)..."
+                if attempt >= 16 && attempt % 10 == 0 {
+                    self.healthDetails = "Hazırlanıyor (\(attempt / 10) sn)..."
                 }
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                let delayNs: UInt64 = attempt <= 40 ? 40_000_000 : 150_000_000
+                try? await Task.sleep(nanoseconds: delayNs)
             }
             guard !Task.isCancelled, !self.shuttingDown, self.generation == expectedGeneration else { return }
             self.status = .failed("Mavie sunucusu zamanında yanıt vermedi. Başka bir örneğin portu kullanmadığından emin olun.")

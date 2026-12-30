@@ -2,15 +2,26 @@
 """Mavie: local personal media, M3U/Xtream/XMLTV EPG catalog, state and playback service."""
 from __future__ import annotations
 import argparse, base64, collections, contextlib, datetime as dt, hashlib, html, http.client, http.cookies
-import ipaddress, json, math, mimetypes, os, re, secrets, signal, socket, sqlite3, subprocess, sys
+import inspect, ipaddress, json, math, mimetypes, os, re, secrets, signal, socket, sqlite3, subprocess, sys
 import threading, time, unicodedata, ssl, urllib.error, urllib.parse, urllib.request, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from playback import PlaybackManager, BITMAP_SUBTITLES, SessionExpiredError, _infer_language as infer_subtitle_language
+from playback import (
+    PlaybackManager,
+    BITMAP_SUBTITLES,
+    QUALITY_PRESETS as _PLAYBACK_QUALITY_PRESETS,
+    SessionExpiredError,
+    plan_playback,
+    _infer_language as infer_subtitle_language,
+)
 import discovery
 import local_media
 import m3u
 import sports
+import subtitles as subtitles_mod
+import thumbnails as thumbnails_mod
+
+QUALITY_PRESETS = frozenset(_PLAYBACK_QUALITY_PRESETS) | frozenset({'original', 'max', '1080p', '720p'})
 
 
 def configure_utf8_stdio():
@@ -115,10 +126,14 @@ def initialize():
         CREATE TABLE IF NOT EXISTS media_tracks(item_id TEXT PRIMARY KEY,data TEXT NOT NULL,updated REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS track_preferences(item_id TEXT PRIMARY KEY,data TEXT NOT NULL,updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS devices(token_hash TEXT PRIMARY KEY,created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,name TEXT NOT NULL,avatar_color TEXT NOT NULL,is_kids INTEGER DEFAULT 0,pin_hash TEXT DEFAULT '',created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,name TEXT NOT NULL,avatar_color TEXT NOT NULL,is_kids INTEGER DEFAULT 0,pin_hash TEXT DEFAULT '',created_at TEXT NOT NULL,age_limit INTEGER DEFAULT 18);
         CREATE TABLE IF NOT EXISTS profile_snapshots(profile_id TEXT PRIMARY KEY,data TEXT NOT NULL);
-        INSERT OR IGNORE INTO profiles VALUES('default','Ana Profil','#7C3AED',0,'',datetime('now'));
         ''')
+        cols = {r[1] for r in c.execute('PRAGMA table_info(profiles)')}
+        if 'age_limit' not in cols:
+            c.execute('ALTER TABLE profiles ADD COLUMN age_limit INTEGER DEFAULT 18')
+        c.execute('UPDATE profiles SET age_limit=7 WHERE is_kids=1 AND (age_limit IS NULL OR age_limit>=18)')
+        c.execute("INSERT OR IGNORE INTO profiles(id,name,avatar_color,is_kids,pin_hash,created_at,age_limit) VALUES('default','Ana Profil','#7C3AED',0,'',datetime('now'),18)")
     os.chmod(DB, 0o600)
 
 
@@ -410,10 +425,76 @@ def get_sync_state():
         return dict(sync_state)
 media_sessions = {}
 internal_sources = {}
+_pending_segment_hooks = {}
 play_clients = {}
 latest_play_request = 0
 multiview_slot_requests = {}
 playback = None
+subtitle_store = subtitles_mod.SubtitleStore()
+
+
+def _get_ffmpeg_path():
+    pb = playback
+    if pb is None:
+        return None
+    for attr in ('ffmpeg_path', '_ffmpeg'):
+        val = getattr(pb, attr, None)
+        if isinstance(val, (str, Path)) and val:
+            return str(val)
+    return None
+
+
+def _create_thumbnail_store():
+    return thumbnails_mod.ThumbnailStore(_get_ffmpeg_path)
+
+
+thumbnail_store = _create_thumbnail_store()
+
+
+def _reset_thumbnail_store():
+    global thumbnail_store
+    old = thumbnail_store
+    thumbnail_store = _create_thumbnail_store()
+    if old is not None:
+        with contextlib.suppress(Exception):
+            old.close()
+
+
+def _account_max_connections():
+    """Return configured account maxConnections (conservative default: 1)."""
+    acct = meta_get('account', {})
+    if isinstance(acct, dict):
+        try:
+            val = int(number(acct.get('maxConnections'), 1))
+            if val >= 1:
+                return val
+        except (ValueError, TypeError):
+            pass
+    return 1
+
+
+def _on_playback_segment_ready(sid, directory, packaging, seg_path, seg_start, seg_end, actual_start_offset):
+    with resource_lock:
+        s = media_sessions.get(sid)
+        item_id = s.get('item') if s else None
+        if not item_id:
+            if len(_pending_segment_hooks) >= 16 and sid not in _pending_segment_hooks:
+                _pending_segment_hooks.pop(next(iter(_pending_segment_hooks)), None)
+            bucket = _pending_segment_hooks.setdefault(sid, [])
+            if len(bucket) < 8:
+                bucket.append((directory, packaging, seg_path, seg_start, seg_end, actual_start_offset))
+            return
+    store = thumbnail_store
+    if store is not None:
+        store.harvest_segment_async(
+            item_id,
+            seg_path,
+            seg_start,
+            seg_end,
+            actual_start_offset=actual_start_offset,
+            packaging=packaging,
+            directory=directory,
+        )
 HTTP_PORT = 8844
 PAIR_CODE = f'{secrets.randbelow(1000000):06d}'
 pair_attempts = collections.defaultdict(list)
@@ -606,6 +687,65 @@ def counts():
 
 
 _ADULT_RE = re.compile(r'(?:^|\W)(?:\+18|18\+)(?=$|\W)|\b(?:adult|yetişkin|yetiskin|erotic|erotik|xxx|porn|korku|horror)\b', re.I)
+_EXPLICIT_ADULT_RE = re.compile(r'(?:^|\W)(?:\+18|18\+)(?=$|\W)|\b(?:adult|yetişkin|yetiskin|erotic|erotik|xxx|porn|nsfw)\b', re.I)
+_MATURE_16_RE = re.compile(r'(?:^|\W)(?:\+16|16\+)(?=$|\W)|\b(?:korku|horror|slasher|gore|vahşet|vahset|kanlı|kanli)\b', re.I)
+_TEEN_13_RE = re.compile(r'(?:^|\W)(?:\+13|13\+)(?=$|\W)|\b(?:gerilim|thriller|suç|suc|crime|savaş|savas|şiddet|siddet|violence)\b', re.I)
+
+
+def normalize_age_limit(raw_age=None, is_kids=False):
+    if raw_age is not None and raw_age != '':
+        try:
+            n = int(raw_age)
+            if n <= 7: return 7
+            if n <= 13: return 13
+            if n <= 16: return 16
+            return 18
+        except (ValueError, TypeError):
+            pass
+    return 7 if is_kids else 18
+
+
+def content_allowed_for_age(name='', category_name='', genres='', age_limit=18, is_kids=False):
+    limit = 7 if (is_kids and age_limit > 7) else normalize_age_limit(age_limit, is_kids)
+    if limit >= 18:
+        return True
+    if isinstance(genres, (list, tuple, set)):
+        genres_text = ', '.join(str(g) for g in genres)
+    else:
+        genres_text = str(genres or '')
+    parts = (str(name or ''), str(category_name or ''), genres_text)
+    for part in parts:
+        if not part:
+            continue
+        if _EXPLICIT_ADULT_RE.search(part):
+            return False
+        if limit <= 13 and _MATURE_16_RE.search(part):
+            return False
+        if limit <= 7 and (_ADULT_RE.search(part) or _TEEN_13_RE.search(part)):
+            return False
+    return True
+
+
+def item_allowed_for_profile(item, prof=None):
+    prof = prof or active_profile()
+    return content_allowed_for_age(
+        item.get('name', ''),
+        item.get('categoryName', ''),
+        item.get('genres') or item.get('genre') or '',
+        age_limit=prof.get('ageLimit', 18),
+        is_kids=bool(prof.get('isKids', False)),
+    )
+
+
+def category_allowed_for_profile(cat_name, prof=None):
+    prof = prof or active_profile()
+    return content_allowed_for_age(
+        cat_name,
+        cat_name,
+        '',
+        age_limit=prof.get('ageLimit', 18),
+        is_kids=bool(prof.get('isKids', False)),
+    )
 
 
 def _hash_pin(pin):
@@ -637,16 +777,24 @@ def active_profile_id():
 def active_profile():
     pid = active_profile_id()
     with connect() as c:
-        row = c.execute('SELECT id,name,avatar_color,is_kids,pin_hash FROM profiles WHERE id=?', (pid,)).fetchone()
+        row = c.execute('SELECT id,name,avatar_color,is_kids,pin_hash,age_limit FROM profiles WHERE id=?', (pid,)).fetchone()
     if not row:
-        return {'id': 'default', 'name': 'Ana Profil', 'avatarColor': '#7C3AED', 'isKids': False, 'hasPin': False}
-    return {'id': row['id'], 'name': row['name'], 'avatarColor': row['avatar_color'], 'isKids': bool(row['is_kids']), 'hasPin': bool(row['pin_hash'])}
+        return {'id': 'default', 'name': 'Ana Profil', 'avatarColor': '#7C3AED', 'isKids': False, 'ageLimit': 18, 'hasPin': False}
+    is_kids = bool(row['is_kids'])
+    age_limit = normalize_age_limit(row['age_limit'], is_kids)
+    return {'id': row['id'], 'name': row['name'], 'avatarColor': row['avatar_color'], 'isKids': is_kids or age_limit <= 7, 'ageLimit': age_limit, 'hasPin': bool(row['pin_hash'])}
 
 
 def list_profiles():
     with connect() as c:
-        rows = c.execute('SELECT id,name,avatar_color,is_kids,pin_hash,created_at FROM profiles ORDER BY CASE WHEN id="default" THEN 0 ELSE 1 END, created_at').fetchall()
-    return [{'id': r['id'], 'name': r['name'], 'avatarColor': r['avatar_color'], 'isKids': bool(r['is_kids']), 'hasPin': bool(r['pin_hash']), 'active': r['id'] == active_profile_id()} for r in rows]
+        rows = c.execute('SELECT id,name,avatar_color,is_kids,pin_hash,age_limit,created_at FROM profiles ORDER BY CASE WHEN id="default" THEN 0 ELSE 1 END, created_at').fetchall()
+    cur = active_profile_id()
+    out = []
+    for r in rows:
+        is_kids = bool(r['is_kids'])
+        age_limit = normalize_age_limit(r['age_limit'], is_kids)
+        out.append({'id': r['id'], 'name': r['name'], 'avatarColor': r['avatar_color'], 'isKids': is_kids or age_limit <= 7, 'ageLimit': age_limit, 'hasPin': bool(r['pin_hash']), 'active': r['id'] == cur})
+    return out
 
 
 def _dump_profile_tables(c):
@@ -739,9 +887,10 @@ def catalog(q):
         cats = c.execute('SELECT category_id AS id,category_name AS name,count(*) AS count FROM items WHERE kind=? GROUP BY category_id ORDER BY category_name', (kind,)).fetchall()
     items_out = [item_json(r) for r in rows]
     cats_out = [dict(r) for r in cats]
-    if active_profile()['isKids']:
-        items_out = [i for i in items_out if not (_ADULT_RE.search(i.get('categoryName', '')) or _ADULT_RE.search(i.get('name', '')))]
-        cats_out = [cat for cat in cats_out if not _ADULT_RE.search(cat.get('name', ''))]
+    prof = active_profile()
+    if prof['ageLimit'] < 18 or prof['isKids']:
+        items_out = [i for i in items_out if item_allowed_for_profile(i, prof)]
+        cats_out = [cat for cat in cats_out if category_allowed_for_profile(cat.get('name', ''), prof)]
     return {'items': items_out, 'total': total, 'page': page, 'pages': pages, 'categories': cats_out}
 
 
@@ -786,9 +935,14 @@ def home():
             kind: c.execute(ITEM_SELECT + ' WHERE i.kind=? ORDER BY i.added DESC,i.id LIMIT 120', (kind,)).fetchall()
             for kind in ('vod', 'series')
         }
-    is_kids = active_profile()['isKids']
+    prof = active_profile()
+    is_kids = prof['isKids']
+    age_limit = prof['ageLimit']
+    is_restricted = age_limit < 18 or is_kids
     def kid_safe(item):
-        return not is_kids or not (_ADULT_RE.search(item.get('categoryName', '')) or _ADULT_RE.search(item.get('name', '')))
+        return (not is_restricted) or item_allowed_for_profile(item, prof)
+    continuing = [i for i in continuing if kid_safe(i)]
+    fav_items = [i for i in (home_item(r) for r in fav) if kid_safe(i)]
     recent = []
     for rows in rows_by_kind.values():
         seen = set()
@@ -801,34 +955,127 @@ def home():
             seen.add(key)
             recent.append(item)
             if len(seen) == 12: break
-    feed = discovery.snapshot(DATA, enabled=provider.mode in ('xtream', 'm3u', 'local'))
+    discovery_enabled = provider.mode in ('xtream', 'm3u', 'local')
     profile_id = active_profile_id()
+    today_iso = dt.datetime.now(discovery.ZONE).date().isoformat()
+    snapshot_is_default = getattr(discovery.snapshot, '__module__', '') == 'discovery'
     with connect() as c:
         with _home_lock:
             lib_ver = _library_version
-        lib_key = (
-            str(DB),
-            lib_ver,
-            tuple(c.execute("SELECT count(*), coalesce(max(added),0), coalesce(max(rowid),0), coalesce(sum(length(extra)),0) FROM items WHERE kind IN ('vod','series')").fetchone()),
-        )
-        hist_key = (
-            tuple(c.execute("SELECT count(*), coalesce(max(updated_at),''), coalesce(sum(position),0), coalesce(sum(completed),0) FROM progress").fetchone()),
-            tuple(c.execute("SELECT count(*), coalesce(max(created_at),'') FROM favorites").fetchone()),
-        )
-        rec_key = (lib_key, hist_key, profile_id, is_kids, feed.get('updatedAt'), len(feed.get('metas', ())), len(feed.get('charts', ())))
+        cat_updated = c.execute("SELECT value FROM meta WHERE key='catalog_updated'").fetchone()
+        lib_stats = tuple(c.execute("SELECT count(*), coalesce(max(added),0), coalesce(max(rowid),0) FROM items WHERE kind IN ('vod','series')").fetchone())
+        lib_key = (str(DB), lib_ver, cat_updated[0] if cat_updated else '', lib_stats)
+        prog_rows = c.execute("SELECT item_id, completed FROM progress ORDER BY item_id").fetchall()
+        fav_rows = c.execute("SELECT item_id FROM favorites ORDER BY item_id").fetchall()
+        hist_hasher = hashlib.sha256()
+        for pr in prog_rows:
+            hist_hasher.update(f"p:{pr[0]}:{int(bool(pr[1]))}\n".encode('utf-8'))
+        for fr in fav_rows:
+            hist_hasher.update(f"f:{fr[0]}\n".encode('utf-8'))
+        hist_key = (lib_ver, hist_hasher.hexdigest())
+
+        def hydrate_persisted(expected_sig):
+            row = c.execute('SELECT value FROM meta WHERE key=?', (f'home_discovery_v1:{profile_id}',)).fetchone()
+            if not row:
+                return None
+            try:
+                saved = json.loads(row[0])
+                if not isinstance(saved, dict) or saved.get('sig') != expected_sig:
+                    return None
+                showcase_ids = saved.get('showcaseIds') or []
+                shelf_specs = saved.get('shelves') or []
+                all_ids = []
+                seen_ids = set()
+                for iid in showcase_ids:
+                    if iid and iid not in seen_ids:
+                        seen_ids.add(iid); all_ids.append(iid)
+                for spec in shelf_specs:
+                    for iid in spec.get('itemIds') or ():
+                        if iid and iid not in seen_ids:
+                            seen_ids.add(iid); all_ids.append(iid)
+                items_by_id = {}
+                for offset in range(0, len(all_ids), 400):
+                    chunk = all_ids[offset:offset + 400]
+                    placeholders = ','.join('?' * len(chunk))
+                    for item_row in c.execute(ITEM_SELECT + f' WHERE i.id IN ({placeholders})', chunk):
+                        hydrated = home_item(item_row)
+                        items_by_id[hydrated['id']] = hydrated
+                if all_ids and not items_by_id:
+                    return None
+                showcase = [items_by_id[iid] for iid in showcase_ids if iid in items_by_id]
+                shelves = []
+                for spec in shelf_specs:
+                    rows_out = [items_by_id[iid] for iid in (spec.get('itemIds') or ()) if iid in items_by_id]
+                    if rows_out:
+                        shelves.append({'id': spec['id'], 'title': spec['title'], 'subtitle': spec.get('subtitle', ''), 'items': rows_out})
+                return {
+                    'shelves': shelves,
+                    'showcase': showcase,
+                    'updatedAt': saved.get('updatedAt'),
+                    'sources': saved.get('sources') or [],
+                    'personalized': bool(saved.get('personalized')),
+                    'topGenres': saved.get('topGenres') or [],
+                }
+            except (ValueError, TypeError, KeyError):
+                return None
+
+        def persist_discovery(sig, rec):
+            try:
+                payload = {
+                    'sig': sig,
+                    'updatedAt': rec.get('updatedAt'),
+                    'sources': rec.get('sources') or [],
+                    'personalized': bool(rec.get('personalized')),
+                    'topGenres': rec.get('topGenres') or [],
+                    'showcaseIds': [i['id'] for i in (rec.get('showcase') or ()) if i.get('id')],
+                    'shelves': [
+                        {
+                            'id': s['id'],
+                            'title': s['title'],
+                            'subtitle': s.get('subtitle', ''),
+                            'itemIds': [i['id'] for i in (s.get('items') or ()) if i.get('id')],
+                        }
+                        for s in (rec.get('shelves') or ())
+                    ],
+                }
+                c.execute('INSERT OR REPLACE INTO meta VALUES(?,?)', (f'home_discovery_v1:{profile_id}', json.dumps(payload, ensure_ascii=False)))
+            except Exception:
+                pass
+
+        feed_stamp = discovery.feed_stamp(DATA) if snapshot_is_default else None
+        fast_sig = json.dumps([lib_stats, cat_updated[0] if cat_updated else '', hist_hasher.hexdigest(), profile_id, is_kids, age_limit, today_iso, list(feed_stamp)], ensure_ascii=False) if feed_stamp is not None else None
+        rec_key_fast = (lib_key, hist_key, profile_id, is_kids, age_limit, today_iso, feed_stamp)
         with _home_lock:
-            cached_rec = _home_cache['recommendations'] if _home_cache['rec_key'] == rec_key else None
+            cached_rec = _home_cache['recommendations'] if (_home_cache['rec_key'] == rec_key_fast and snapshot_is_default) else None
             cached_lib = _home_cache['library'] if _home_cache['lib_key'] == lib_key else None
         if cached_rec is not None:
             recommendations = cached_rec
-        else:
-            library = cached_lib if cached_lib is not None else [home_item(r) for r in c.execute(ITEM_SELECT + " WHERE i.kind IN ('vod','series')")]
-            filtered_lib = [i for i in library if kid_safe(i)] if is_kids else library
-            history = [home_item(r) for r in c.execute(ITEM_SELECT + " WHERE p.item_id IS NOT NULL OR f.item_id IS NOT NULL")]
-            recommendations = discovery.build(filtered_lib, history, feed)
+            discovery.trigger_refresh_if_needed(DATA, enabled=discovery_enabled)
+        elif fast_sig is not None and lib_stats[0] > 0 and (restored_rec := hydrate_persisted(fast_sig)) is not None:
+            recommendations = restored_rec
             with _home_lock:
-                _home_cache.update(lib_key=lib_key, library=library, rec_key=rec_key, recommendations=recommendations)
-    return {'continueWatching': continuing, 'favorites': [home_item(r) for r in fav], 'recent': recent, 'counts': counts(), 'discovery': recommendations}
+                _home_cache.update(rec_key=rec_key_fast, recommendations=recommendations)
+            discovery.trigger_refresh_if_needed(DATA, enabled=discovery_enabled)
+        else:
+            feed = discovery.snapshot(DATA, enabled=discovery_enabled)
+            rec_key = rec_key_fast if snapshot_is_default else (lib_key, hist_key, profile_id, is_kids, age_limit, today_iso, feed.get('updatedAt'), len(feed.get('metas', ())), len(feed.get('charts', ())))
+            with _home_lock:
+                cached_rec2 = _home_cache['recommendations'] if _home_cache['rec_key'] == rec_key else None
+            if cached_rec2 is not None:
+                recommendations = cached_rec2
+            else:
+                library = cached_lib if cached_lib is not None else [home_item(r) for r in c.execute(ITEM_SELECT + " WHERE i.kind IN ('vod','series')")]
+                filtered_lib = [i for i in library if kid_safe(i)] if is_restricted else library
+                history = [home_item(r) for r in c.execute(ITEM_SELECT + " WHERE p.item_id IS NOT NULL OR f.item_id IS NOT NULL")]
+                recommendations = discovery.build(filtered_lib, history, feed)
+                if snapshot_is_default and lib_stats[0] > 0:
+                    post_stamp = discovery.feed_stamp(DATA)
+                    post_sig = json.dumps([lib_stats, cat_updated[0] if cat_updated else '', hist_hasher.hexdigest(), profile_id, is_kids, age_limit, today_iso, list(post_stamp)], ensure_ascii=False)
+                    persist_discovery(post_sig, recommendations)
+                    rec_key = (lib_key, hist_key, profile_id, is_kids, age_limit, today_iso, post_stamp)
+                with _home_lock:
+                    _home_cache.update(lib_key=lib_key, library=library, rec_key=rec_key, recommendations=recommendations)
+    return {'continueWatching': continuing, 'favorites': fav_items, 'recent': recent, 'counts': counts(), 'discovery': recommendations}
 
 
 def series_episode_rows(c, parent_id):
@@ -841,6 +1088,82 @@ def following_episode(iid, parent_id):
     with connect() as c:
         rows = series_episode_rows(c, parent_id)
     return next((item_json(following) for current, following in zip(rows, rows[1:]) if current['id'] == iid), None)
+
+
+def _build_media_summary(iid, info, row=None):
+    tracks = cached_tracks(iid, fresh=False)
+    extra = info if isinstance(info, dict) else {}
+    ext_subs = all_external_subtitles(iid, row) if row is not None else []
+
+    width = int((tracks or {}).get('width') or extra.get('width') or 0)
+    height = int((tracks or {}).get('height') or extra.get('height') or 0)
+    hdr = bool((tracks or {}).get('hdr') or extra.get('hdr'))
+    hdr_format = str((tracks or {}).get('hdrFormat') or extra.get('hdrFormat') or '').strip().lower()
+    dovi_profile = (tracks or {}).get('doviProfile')
+    if dovi_profile is None and 'doviProfile' in extra:
+        dovi_profile = extra.get('doviProfile')
+    video_codec = str((tracks or {}).get('videoCodec') or extra.get('videoCodec') or '').strip().lower()
+
+    audio_list = []
+    for a in (tracks or {}).get('audio') or []:
+        if not isinstance(a, dict):
+            continue
+        audio_list.append({
+            'language': str(a.get('language') or 'und'),
+            'codec': str(a.get('codec') or '').lower(),
+            'channels': str(a.get('channels') or ''),
+            'channelCount': int(a.get('channelCount') or 0),
+            'title': str(a.get('title') or ''),
+            'default': bool(a.get('default')),
+        })
+    if not audio_list and extra.get('audioCodec'):
+        audio_list.append({
+            'language': 'und',
+            'codec': str(extra.get('audioCodec') or '').lower(),
+            'channels': str(extra.get('audioChannels') or ''),
+            'channelCount': 0,
+            'title': '',
+            'default': True,
+        })
+
+    first_audio = next((a for a in audio_list if a.get('default')), audio_list[0] if audio_list else None)
+    audio_codec = first_audio['codec'] if first_audio else ''
+    audio_channels = first_audio['channels'] if first_audio else ''
+
+    all_subs = list((tracks or {}).get('subtitles') or []) + list(ext_subs)
+    sub_langs = []
+    seen_langs = set()
+    for s in all_subs:
+        if not isinstance(s, dict):
+            continue
+        lang = str(s.get('language') or 'und').lower()
+        if lang and lang != 'und' and lang not in seen_langs:
+            seen_langs.add(lang)
+            sub_langs.append(lang)
+    subtitles_count = len(all_subs)
+    has_turkish_sub = 'tur' in seen_langs
+
+    chapters = list((tracks or {}).get('chapters') or [])
+    chapters_count = len(chapters)
+
+    return {
+        'width': width,
+        'height': height,
+        'hdr': hdr,
+        'hdrFormat': hdr_format,
+        'doviProfile': dovi_profile,
+        'videoCodec': video_codec,
+        'audio': audio_list,
+        'audioCodec': audio_codec,
+        'audioChannels': audio_channels,
+        'audioCount': len(audio_list),
+        'subtitlesCount': subtitles_count,
+        'subtitleCount': subtitles_count,
+        'subtitlesLanguages': sub_langs,
+        'hasTurkishSub': has_turkish_sub,
+        'chaptersCount': chapters_count,
+        'chapterCount': chapters_count,
+    }
 
 
 def detail(iid):
@@ -907,7 +1230,7 @@ def detail(iid):
             global _library_version
             _library_version += 1
         r = get_row(iid)
-    return {'item': item_json(r), 'info': info, 'seasons': seasons}
+    return {'item': item_json(r), 'info': info, 'seasons': seasons, 'mediaSummary': _build_media_summary(iid, info, r)}
 
 
 def playlists():
@@ -981,27 +1304,105 @@ def abort_connections(connections):
         try:
             response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
         except (AttributeError, OSError): pass
-        with contextlib.suppress(OSError, ValueError): response.close()
+        with contextlib.suppress(OSError, ValueError, RuntimeError): response.close()
+
+
+def _notify_source_cond(source):
+    """Wake any Handler.proxy() waiters for an internal source (caller must hold resource_lock)."""
+    cond = source.get('proxyCond') if isinstance(source, dict) else None
+    if cond is not None:
+        cond.notify_all()
+
+
+def _close_source_tap(source_obj, completed_eof=False):
+    if not isinstance(source_obj, dict):
+        return
+    tap = source_obj.pop('mkvTap', None)
+    item_id = source_obj.get('itemId')
+    tap_id = source_obj.get('tapId')
+    if tap is None and not (item_id and tap_id):
+        return
+    if subtitle_store is not None and item_id and tap_id:
+        with contextlib.suppress(Exception):
+            subtitle_store.close_raw_mkv_tap(item_id, tap_id, completed_eof=completed_eof)
+        if tap is not None:
+            with contextlib.suppress(Exception):
+                tap.close(completed_eof=completed_eof)
+    elif tap is not None:
+        with contextlib.suppress(Exception):
+            tap.close(completed_eof=completed_eof)
+
+
+def _on_playback_session_cleanup(sid, completed_eof=False):
+    tap_snapshot = None
+    with resource_lock:
+        s = media_sessions.get(sid)
+        tok = s.get('sourceToken') if isinstance(s, dict) else None
+        source = internal_sources.get(tok) if tok else None
+        if source is None:
+            for cand in internal_sources.values():
+                if isinstance(cand, dict) and cand.get('sessionId') == sid:
+                    source = cand
+                    break
+        if isinstance(source, dict) and source.get('mkvTap') is not None:
+            tap_snapshot = {
+                'mkvTap': source.pop('mkvTap', None),
+                'itemId': source.get('itemId'),
+                'tapId': source.get('tapId'),
+            }
+    if tap_snapshot is not None:
+        _close_source_tap(tap_snapshot, completed_eof=completed_eof)
+    subtitle_store.finish_session(sid, completed_eof=completed_eof)
+
+
+def _playback_start_accepts_kwarg(fn, name):
+    target = getattr(fn, 'side_effect', None)
+    if not callable(target) or isinstance(target, type):
+        target = fn
+    try:
+        params = inspect.signature(target).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name
+        for p in params
+    )
 
 
 def stop_session(sid):
     with resource_lock:
         s = media_sessions.pop(sid, None)
+        _pending_segment_hooks.pop(sid, None)
         source = internal_sources.pop(s.get('sourceToken'), None) if s else None
         connections = list(s.get('connections', ())) if s else []
-        if source: connections.extend(source.get('connections', ()))
+        if source:
+            connections.extend(source.get('connections', ()))
+            _notify_source_cond(source)
     abort_connections(connections)
     if playback is not None:
         playback.stop(sid)
+    _close_source_tap(source, completed_eof=False)
+    subtitle_store.finish_session(sid)
 
 
 def stop_all():
     with resource_lock:
         sessions = list(media_sessions)
         orphan_sources = list(internal_sources.values())
+        _pending_segment_hooks.clear()
     for sid in sessions: stop_session(sid)
-    with resource_lock: internal_sources.clear()
-    for source in orphan_sources: abort_connections(list(source.get('connections', ())))
+    with resource_lock:
+        orphan_sources.extend(internal_sources.values())
+        internal_sources.clear()
+        for source in orphan_sources:
+            _notify_source_cond(source)
+    seen = set()
+    for source in orphan_sources:
+        if id(source) in seen:
+            continue
+        seen.add(id(source))
+        abort_connections(list(source.get('connections', ())))
+        _close_source_tap(source, completed_eof=False)
 
 
 
@@ -1042,6 +1443,79 @@ def portable_item_row(r):
         number(r.get('addedAt')), json.dumps(extra, ensure_ascii=False))
 
 
+_AUDIO_PREF_RE = re.compile(r'(?:auto|stream:[0-9]{1,5})')
+_SUBTITLE_PREF_RE = re.compile(r'(?:off|stream:[0-9]{1,5}|sidecar:[0-9]{1,5}|external:[A-Za-z0-9_-]{1,40})')
+_CLIENT_AUDIO_PREF_RE = re.compile(r'(?:auto|hls:[0-9]{1,5}|native:[0-9]{1,5})')
+_CLIENT_SUBTITLE_PREF_RE = re.compile(r'(?:off|hls:[0-9]{1,5}|native:[0-9]{1,5})')
+
+
+def _normalize_track_pref_value(key, value):
+    if value is None or not isinstance(value, str):
+        return value
+    raw = value.strip()
+    if key in ('audio', 'subtitle') and re.fullmatch(r'[0-9]{1,5}', raw):
+        return f'stream:{raw}'
+    return raw
+
+
+def _enrich_tracks(tracks):
+    """Ensure every cached or freshly probed track carries normalized 4K, DoVi, chapter & subtitle metadata."""
+    if not isinstance(tracks, dict):
+        return {'audio': [], 'subtitles': [], 'chapters': [], 'scanned': False}
+    out = dict(tracks)
+    audio_out = []
+    for a in out.get('audio') or []:
+        if not isinstance(a, dict):
+            continue
+        entry = dict(a)
+        entry['language'] = subtitles_mod.normalize_language(entry.get('language'), entry.get('title', ''))
+        audio_out.append(entry)
+    subs_out = []
+    for pos, s in enumerate(out.get('subtitles') or []):
+        if not isinstance(s, dict):
+            continue
+        entry = dict(s)
+        codec = str(entry.get('codec') or '').strip().lower()
+        caps = subtitles_mod.subtitle_codec_capabilities(codec)
+        if not codec and entry.get('bitmap'):
+            caps = {
+                'kind': 'bitmap',
+                'bitmap': True,
+                'supported': True,
+                'overlaySupported': False,
+                'burnInRequired': True,
+            }
+        entry['codec'] = codec
+        entry['language'] = subtitles_mod.normalize_language(entry.get('language'), entry.get('title', ''))
+        entry['subtitleIndex'] = entry.get('subtitleIndex', pos)
+        entry['kind'] = caps['kind']
+        entry['bitmap'] = caps['bitmap']
+        entry['supported'] = caps['supported']
+        entry['overlaySupported'] = caps['overlaySupported']
+        entry['burnInRequired'] = caps['burnInRequired']
+        entry.setdefault('source', 'embedded')
+        subs_out.append(entry)
+    chapters_out = []
+    for idx, ch in enumerate(out.get('chapters') or []):
+        if not isinstance(ch, dict):
+            continue
+        ch_start = max(0.0, number(ch.get('start'), 0.0))
+        ch_end = max(ch_start, number(ch.get('end'), ch_start))
+        raw_idx = ch.get('index', idx)
+        ch_idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else idx
+        chapters_out.append({
+            'index': ch_idx,
+            'start': round(ch_start, 3),
+            'end': round(ch_end, 3),
+            'title': string(ch.get('title') or '', 180).strip(),
+        })
+    out['audio'] = audio_out
+    out['subtitles'] = subs_out
+    out['chapters'] = chapters_out
+    out.setdefault('scanned', False)
+    return out
+
+
 def track_preferences(iid):
     with connect() as c: row = c.execute('SELECT data FROM track_preferences WHERE item_id=?', (iid,)).fetchone()
     defaults = {'audio': 'auto', 'subtitle': 'off', 'clientAudio': None, 'clientSubtitle': None}
@@ -1054,13 +1528,16 @@ def track_preferences(iid):
 def save_track_preferences(iid, changes):
     with profile_lock:
         pref = track_preferences(iid)
-        patterns = {'audio': r'(?:auto|stream:[0-9]{1,5})', 'subtitle': r'(?:off|stream:[0-9]{1,5})',
-                    'clientAudio': r'(?:auto|hls:[0-9]{1,5}|native:[0-9]{1,5})',
-                    'clientSubtitle': r'(?:off|hls:[0-9]{1,5}|native:[0-9]{1,5})'}
+        patterns = {
+            'audio': _AUDIO_PREF_RE,
+            'subtitle': _SUBTITLE_PREF_RE,
+            'clientAudio': _CLIENT_AUDIO_PREF_RE,
+            'clientSubtitle': _CLIENT_SUBTITLE_PREF_RE,
+        }
         for key, pattern in patterns.items():
             if key in changes:
-                value = changes[key]
-                if value is not None and (not isinstance(value, str) or not re.fullmatch(pattern, value)):
+                value = _normalize_track_pref_value(key, changes[key])
+                if value is not None and (not isinstance(value, str) or not pattern.fullmatch(value)):
                     raise ValueError('Ses veya altyazı seçimi geçersiz.')
                 if value is None and key in ('audio', 'subtitle'): raise ValueError('Parça seçimi boş olamaz.')
                 pref[key] = value
@@ -1071,7 +1548,14 @@ def save_track_preferences(iid, changes):
 def cached_tracks(iid, fresh=False):
     with connect() as c: row = c.execute('SELECT data,updated FROM media_tracks WHERE item_id=?', (iid,)).fetchone()
     if row and (not fresh or time.time() - row['updated'] < (300 if iid.startswith('live:') else 86400)):
-        try: return json.loads(row['data'])
+        try:
+            data = json.loads(row['data'])
+            if isinstance(data, dict):
+                # Re-probe legacy pre-4K/pre-DoVi/pre-chapter cached entries on fresh VOD/episode requests.
+                if fresh and not iid.startswith('live:'):
+                    if (data.get('videoCodec') and 'width' not in data) or 'chapters' not in data:
+                        return None
+                return _enrich_tracks(data)
         except (ValueError, TypeError): pass
     return None
 
@@ -1086,31 +1570,49 @@ def sidecar_subtitles(iid, r=None):
     if not isinstance(subs, list) or not subs:
         return []
     out = []
-    for idx, sub_path in enumerate(subs[:8]):
+    for idx, sub_path in enumerate(subs[:16]):
         if not isinstance(sub_path, str) or not sub_path.strip():
             continue
         p = Path(sub_path)
-        lang = infer_subtitle_language('und', p.stem)
+        lang = subtitles_mod.normalize_language('und', p.stem)
         out.append({
             'id': f'sidecar:{idx}',
             'index': idx,
+            'subtitleIndex': idx,
             'language': lang,
             'title': p.name,
+            'codec': p.suffix.lstrip('.').lower() or 'srt',
+            'kind': 'text',
+            'bitmap': False,
+            'supported': True,
+            'overlaySupported': True,
+            'burnInRequired': False,
+            'source': 'sidecar',
             'url': f'/api/subtitles/{urllib.parse.quote(iid, safe="")}/{idx}.vtt',
         })
     return out
 
 
-def tracks_response(iid, probe=False):
+def all_external_subtitles(iid, r=None):
+    out = sidecar_subtitles(iid, r)
+    for ext in subtitle_store.list_external(iid):
+        entry = dict(ext)
+        entry.setdefault('url', f'/api/subtitles/{urllib.parse.quote(iid, safe="")}/track/{urllib.parse.quote(entry["id"], safe="")}.vtt')
+        out.append(entry)
+    return out
+
+
+def tracks_response(iid, probe=False, force=False):
     r = get_row(iid)
-    tracks = cached_tracks(iid, fresh=probe)
-    if probe and (not isinstance(tracks, dict) or not tracks.get('scanned')) and playback.available and r['kind'] != 'series':
+    tracks = None if force else cached_tracks(iid, fresh=probe)
+    if (probe or force) and (not isinstance(tracks, dict) or not tracks.get('scanned')) and playback.available and r['kind'] != 'series':
         token = secrets.token_urlsafe(32)
         with resource_lock:
             internal_sources[token] = {'url': provider.source(r, hls=False), 'touched': time.monotonic()}
         try:
             probed = playback.probe(f'http://127.0.0.1:{HTTP_PORT}/internal/source/{token}')
             if isinstance(probed, dict) and probed.get('scanned'):
+                probed = _enrich_tracks(probed)
                 probed.setdefault('duration', None)
                 with connect() as c:
                     c.execute('INSERT OR REPLACE INTO media_tracks VALUES(?,?,?)', (iid, json.dumps(probed, ensure_ascii=False), time.time()))
@@ -1120,12 +1622,15 @@ def tracks_response(iid, probe=False):
         finally:
             with resource_lock:
                 source = internal_sources.pop(token, None)
+                _notify_source_cond(source)
             if source:
                 abort_connections(list(source.get('connections', ())))
+    enriched = _enrich_tracks(tracks) if isinstance(tracks, dict) else {'audio': [], 'subtitles': [], 'chapters': [], 'scanned': False}
     return {
-        'tracks': tracks or {'audio': [], 'subtitles': [], 'scanned': False},
+        'tracks': enriched,
+        'chapters': enriched.get('chapters', []),
         'selection': track_preferences(iid),
-        'externalSubtitles': sidecar_subtitles(iid, r),
+        'externalSubtitles': all_external_subtitles(iid, r),
     }
 
 
@@ -1171,11 +1676,44 @@ def ensure_current_play_request(request):
             raise PlaybackError('Daha yeni bir oynatma isteği alındı.', code='superseded')
 
 
+def _sanitize_capabilities(raw_caps):
+    if not isinstance(raw_caps, dict):
+        return None
+    return {
+        'hevc': bool(raw_caps.get('hevc')),
+        'hevc10': bool(raw_caps.get('hevc10')),
+        'fmp4': bool(raw_caps.get('fmp4')),
+        'av1': bool(raw_caps.get('av1')),
+        'vp9': bool(raw_caps.get('vp9')),
+        'dpr': max(1.0, min(4.0, number(raw_caps.get('dpr'), 1.0))),
+    }
+
+
+def _ensure_playback_hooks():
+    if isinstance(playback, PlaybackManager):
+        if getattr(playback, '_cleanup_hook', None) is None:
+            playback.set_cleanup_hook(_on_playback_session_cleanup)
+        if getattr(playback, '_segment_hook', None) is None:
+            playback.set_segment_hook(_on_playback_segment_ready)
+
+
+_ensure_playback_cleanup_hook = _ensure_playback_hooks
+
+
 def play_item(iid, mode, start, options=None):
     options = options or {}
     r = get_row(iid)
     if r['kind'] == 'series': raise ValueError('Oynatmak için bir dizi bölümü seçin.')
+    prof = active_profile()
+    if prof['ageLimit'] < 18 or prof['isKids']:
+        row_extra = json.loads(r['extra'])
+        if not content_allowed_for_age(r['name'], r['category_name'], row_extra.get('genre', ''), prof['ageLimit'], prof['isKids']):
+            raise PermissionError(f"Bu içerik {prof['name']} profilinin yaş sınırlaması ({prof['ageLimit']}+) nedeniyle engellendi.")
     if mode not in ('direct', 'remux', 'transcode'): raise ValueError('Oynatma modu geçersiz.')
+    quality = str(options.get('quality') or 'original').strip().lower()
+    if quality not in QUALITY_PRESETS:
+        raise ValueError('Geçersiz video kalitesi.')
+    client_caps = _sanitize_capabilities(options.get('capabilities'))
     is_multiview = bool(options.get('multiview'))
     request = register_play_request(options)
     mv_slot = request[1] if isinstance(request, tuple) and request[0] == 'multiview' else None
@@ -1194,16 +1732,19 @@ def play_item(iid, mode, start, options=None):
         except (RuntimeError, ValueError): pass
     next_episode = following_episode(iid, extra['parentId']) if r['kind'] == 'episode' and extra.get('parentId') else None
     codec, pixels = extra.get('videoCodec', ''), extra.get('pixelFormat', '')
-    if mode == 'remux' and ((codec and codec not in ('h264', 'avc', 'avc1')) or
-                            (pixels and pixels not in ('yuv420p', 'yuvj420p', 'nv12'))): mode = 'transcode'
     selection = track_preferences(iid)
-    for key, field, default in (('audio', 'audioTrack', 'auto'), ('subtitle', 'subtitleTrack', 'off')):
+    explicit_fields = set()
+    for key, field, pattern in (
+        ('audio', 'audioTrack', _AUDIO_PREF_RE),
+        ('subtitle', 'subtitleTrack', _SUBTITLE_PREF_RE),
+    ):
         if field in options:
-            value = options[field]
-            if not isinstance(value, str) or not re.fullmatch(r'(?:' + default + r'|stream:[0-9]{1,5})', value):
+            value = _normalize_track_pref_value(key, options[field])
+            if not isinstance(value, str) or not pattern.fullmatch(value):
                 raise ValueError('Ses veya altyazı parçası geçersiz.')
             selection[key] = value
             selection['clientAudio' if key == 'audio' else 'clientSubtitle'] = None
+            explicit_fields.add(key)
     with play_lock:
         ensure_current_play_request(request)
         if is_multiview:
@@ -1230,8 +1771,9 @@ def play_item(iid, mode, start, options=None):
         duration = max(0, number(extra.get('duration'))) or (r['p_duration'] or None)
         skip_probe = is_multiview and mode == 'direct'
         token = None if skip_probe else secrets.token_urlsafe(32)
+        resolved_src = provider.source(r, hls=False) if token is not None else ''
         if token is not None:
-            with resource_lock: internal_sources[token] = {'url': provider.source(r, hls=False), 'touched': time.monotonic()}
+            with resource_lock: internal_sources[token] = {'url': resolved_src, 'touched': time.monotonic()}
         local_source = f'http://127.0.0.1:{HTTP_PORT}/internal/source/{token}' if token is not None else ''
         tracks = None if options.get('refreshTracks') else cached_tracks(iid, fresh=True)
         try:
@@ -1247,69 +1789,280 @@ def play_item(iid, mode, start, options=None):
                 abort_connections(connections)
                 if failure: raise PlaybackError(failure['error'], mode=mode, code=failure['code'])
                 if isinstance(tracks, dict) and tracks.get('scanned'):
+                    tracks = _enrich_tracks(tracks)
                     tracks.setdefault('duration', None)
                     with connect() as c: c.execute('INSERT OR REPLACE INTO media_tracks VALUES(?,?,?)', (iid, json.dumps(tracks, ensure_ascii=False), time.time()))
-            if not isinstance(tracks, dict): tracks = {'audio': [], 'subtitles': [], 'scanned': False}
-            if mode == 'remux':
-                p_codec = codec or tracks.get('videoCodec', '')
-                p_pixels = pixels or tracks.get('pixelFormat', '')
-                if ((p_codec and p_codec not in ('h264', 'avc', 'avc1')) or
-                        (p_pixels and p_pixels not in ('yuv420p', 'yuvj420p', 'nv12'))): mode = 'transcode'
+            tracks = _enrich_tracks(tracks) if isinstance(tracks, dict) else {'audio': [], 'subtitles': [], 'scanned': False}
             if not live:
                 duration = max(0, number(tracks.get('duration'))) or duration
                 if duration:
                     start = min(start, max(0, duration - .1))
             audio = next((x for x in tracks.get('audio', []) if x['id'] == selection['audio']), None)
             subtitle = next((x for x in tracks.get('subtitles', []) if x['id'] == selection['subtitle']), None)
-            # A saved stream can disappear when a live channel changes its feed.
-            # Explicit invalid requests fail; old preferences safely revert.
-            for key, field, group, default in (('audio', 'audioTrack', 'audio', 'auto'), ('subtitle', 'subtitleTrack', 'subtitles', 'off')):
-                if selection[key] != default and not any(x['id'] == selection[key] for x in tracks.get(group, [])):
-                    if field in options: raise ValueError('Seçilen parça bu içerikte bulunamadı. Parçaları yeniden tarayın.')
-                    selection[key] = default
-            if selection['audio'] != 'auto' or selection['subtitle'] != 'off':
-                if not playback.available: raise RuntimeError('Ses ve altyazı seçimi için yerel oynatma bileşeni gerekiyor.')
+            ext_subs = all_external_subtitles(iid, r)
+            ext_sub_ids = {s['id'] for s in ext_subs}
+
+            # Validate stream selections ONLY when tracks were actually scanned;
+            # never wipe saved track_preferences on a transient probe timeout.
+            if tracks.get('scanned'):
+                if selection['audio'] != 'auto' and not any(x['id'] == selection['audio'] for x in tracks.get('audio', [])):
+                    if 'audio' in explicit_fields:
+                        raise ValueError('Seçilen parça bu içerikte bulunamadı. Parçaları yeniden tarayın.')
+                    selection['audio'] = 'auto'
+                if selection['subtitle'] != 'off':
+                    sub_val = selection['subtitle']
+                    if sub_val.startswith('stream:'):
+                        if not any(x['id'] == sub_val for x in tracks.get('subtitles', [])):
+                            if 'subtitle' in explicit_fields:
+                                raise ValueError('Seçilen parça bu içerikte bulunamadı. Parçaları yeniden tarayın.')
+                            selection['subtitle'] = 'off'
+                            subtitle = None
+                    elif sub_val not in ext_sub_ids:
+                        if 'subtitle' in explicit_fields:
+                            raise ValueError('Seçilen altyazı parçası bulunamadı.')
+                        selection['subtitle'] = 'off'
+            elif 'audio' in explicit_fields or 'subtitle' in explicit_fields:
+                if 'audio' in explicit_fields and selection['audio'] != 'auto' and audio is None:
+                    raise ValueError('Seçilen parça bu içerikte bulunamadı. Parçaları yeniden tarayın.')
+                if 'subtitle' in explicit_fields and selection['subtitle'].startswith('stream:') and subtitle is None:
+                    raise ValueError('Seçilen parça bu içerikte bulunamadı. Parçaları yeniden tarayın.')
+
+            is_bitmap_sub = bool(
+                subtitle and (
+                    subtitle.get('burnInRequired') is True
+                    or subtitles_mod.is_burnin_bitmap_codec(subtitle.get('codec', ''))
+                )
+            )
+            # Only alternate audio selection, burn-in bitmap subtitles (dvd/dvb/xsub), or explicit
+            # downscale quality requires FFmpeg. Text, sidecar, external & HDMV PGS overlay subtitles
+            # stay decoupled with zero blackout!
+            if selection['audio'] != 'auto':
+                if not playback.available: raise RuntimeError('Ses seçimi için yerel oynatma bileşeni gerekiyor.')
                 if mode == 'direct': mode = 'remux'
-            if subtitle and subtitle.get('bitmap'): mode = 'transcode'
+            if is_bitmap_sub:
+                if not playback.available: raise RuntimeError('Görüntü altyazısı için yerel oynatma bileşeni gerekiyor.')
+                mode = 'transcode'
+            if mode == 'direct' and quality not in ('original', 'max') and not live and playback.available:
+                mode = 'transcode'
+
+            video_info = {
+                'scanned': bool(tracks.get('scanned')),
+                'videoCodec': tracks.get('videoCodec') or codec or '',
+                'pixelFormat': tracks.get('pixelFormat') or pixels or '',
+                'width': int(tracks.get('width') or 0),
+                'height': int(tracks.get('height') or 0),
+                'bitDepth': int(tracks.get('bitDepth') or 0),
+                'hdr': bool(tracks.get('hdr')),
+                'hdrFormat': tracks.get('hdrFormat', ''),
+                'colorTransfer': tracks.get('colorTransfer', ''),
+                'colorPrimaries': tracks.get('colorPrimaries', ''),
+                'colorSpace': tracks.get('colorSpace', ''),
+                'doviProfile': tracks.get('doviProfile'),
+                'doviCompatId': tracks.get('doviCompatId'),
+                'doviHasEl': bool(tracks.get('doviHasEl')),
+            }
+
+            plan = None
+            if mode != 'direct':
+                fcaps = playback.capabilities if isinstance(playback, PlaybackManager) else {}
+                plan = plan_playback(
+                    requested_mode=mode,
+                    quality=quality,
+                    video_info=video_info,
+                    client_caps=client_caps,
+                    ffmpeg_caps=fcaps,
+                    bitmap_subtitle=is_bitmap_sub,
+                    live=live,
+                )
+                mode = plan['mode']
+
             ensure_current_play_request(request)
             if mode == 'direct':
+                direct_source = None
                 if token is not None:
-                    with resource_lock: internal_sources.pop(token, None)
+                    with resource_lock:
+                        direct_source = internal_sources.pop(token, None)
+                        _notify_source_cond(direct_source)
+                if direct_source:
+                    abort_connections(list(direct_source.get('connections', ())))
+                    _close_source_tap(direct_source, completed_eof=False)
                 sid = secrets.token_urlsafe(18)
                 source = provider.source(r, hls=live)
                 with resource_lock: media_sessions[sid] = {'resources': {}, 'reverse': {}, 'touched': time.monotonic(), 'owner': None, 'item': iid, 'multiview': is_multiview, 'multiviewSlot': mv_slot}
-                result = {'sessionId': sid, 'url': resource_for(sid, source), 'type': 'hls' if live else 'file', 'startOffset': 0, 'duration': duration, 'mode': mode}
+                direct_vinfo = {
+                    'width': video_info['width'],
+                    'height': video_info['height'],
+                    'codec': video_info['videoCodec'],
+                    'sourceCodec': video_info['videoCodec'],
+                    'hdr': video_info['hdr'],
+                    'sourceHdr': video_info['hdr'],
+                    'hdrFormat': video_info['hdrFormat'],
+                    'doviProfile': video_info['doviProfile'],
+                    'packaging': 'direct',
+                    'encoder': 'direct',
+                    'quality': quality,
+                    'targetWidth': video_info['width'],
+                    'targetHeight': video_info['height'],
+                }
+                result = {
+                    'sessionId': sid,
+                    'url': resource_for(sid, source),
+                    'type': 'hls' if live else 'file',
+                    'startOffset': 0,
+                    'actualStartOffset': 0,
+                    'duration': duration,
+                    'mode': mode,
+                    'videoInfo': direct_vinfo,
+                }
             else:
+                _ensure_playback_hooks()
                 if audio is None and selection['audio'] == 'auto':
                     audio = next((x for x in tracks.get('audio', []) if x.get('default')), next(iter(tracks.get('audio', [])), None))
+                enable_sidetap = False
+                if not live:
+                    is_local_src = (
+                        (isinstance(local_source, str) and local_source.startswith('local://'))
+                        or (isinstance(resolved_src, str) and resolved_src.startswith('local://'))
+                    )
+                    if is_local_src:
+                        enable_sidetap = False
+                    else:
+                        ext = str(r['extension'] or '').strip().lower().lstrip('.')
+                        container = str((video_info or {}).get('container') or tracks.get('container') or '').lower()
+                        url_path = urllib.parse.urlparse(resolved_src).path.lower() if isinstance(resolved_src, str) else ''
+                        is_explicit_mkv = (
+                            ext in ('mkv', 'webm', 'mka', 'mks')
+                            or 'matroska' in container
+                            or 'webm' in container
+                            or url_path.endswith(('.mkv', '.webm', '.mka', '.mks'))
+                        )
+                        is_mp4_mov_ts = (
+                            not is_explicit_mkv
+                            and (
+                                ext in ('mp4', 'm4v', 'mov', 'ts', 'm2ts')
+                                or any(tok in container for tok in ('mp4', 'mov', 'mpegts'))
+                                or url_path.endswith(('.mp4', '.m4v', '.mov', '.ts', '.m2ts'))
+                            )
+                        )
+                        if is_mp4_mov_ts:
+                            enable_sidetap = (start <= 0.5)
+                        else:
+                            enable_sidetap = False
+                            if token is not None:
+                                tap = subtitle_store.create_raw_mkv_tap(
+                                    iid,
+                                    token,
+                                    subtitle_tracks=tracks.get('subtitles', []),
+                                    start_offset=start,
+                                )
+                                with resource_lock:
+                                    src_entry = internal_sources.get(token)
+                                    if src_entry is not None:
+                                        src_entry['mkvTap'] = tap
+                                        src_entry['itemId'] = iid
+                                        src_entry['tapId'] = token
+                                if src_entry is None:
+                                    subtitle_store.close_raw_mkv_tap(iid, token, completed_eof=False)
                 kwargs = {}
                 if audio: kwargs['audio_index'] = audio['index']
                 if subtitle:
                     kwargs.update(subtitle_index=subtitle['index'], subtitle_codec=subtitle.get('codec', ''),
                                   subtitle_name=subtitle.get('title') or subtitle.get('language') or 'Altyazı',
                                   subtitle_language=subtitle.get('language') or 'und')
+                if isinstance(playback, PlaybackManager):
+                    kwargs.update(
+                        quality=quality,
+                        capabilities=client_caps,
+                        video_info=video_info,
+                        subtitle_tracks=tracks.get('subtitles', []),
+                        audio_info=audio,
+                        enable_sidetap=enable_sidetap,
+                    )
+                elif _playback_start_accepts_kwarg(playback.start, 'enable_sidetap'):
+                    kwargs['enable_sidetap'] = enable_sidetap
                 result = playback.start(local_source, mode=mode, start=0 if live else start, duration=duration, live=live, **kwargs)
                 sid = result['sessionId']
                 try: ensure_current_play_request(request)
                 except PlaybackError:
                     playback.stop(sid)
                     raise
+                sidetap = result.pop('sidetap', None)
+                if isinstance(sidetap, dict) and sidetap.get('path') and sidetap.get('trackMap'):
+                    track_langs = {
+                        int(t['index']): str(t.get('language') or 'und')
+                        for t in (sidetap.get('tracks') or ())
+                        if isinstance(t, dict) and isinstance(t.get('index'), int)
+                    }
+                    subtitle_store.register_session(
+                        sid,
+                        iid,
+                        sidetap['path'],
+                        sidetap['trackMap'],
+                        start_offset=result.get('actualStartOffset', result.get('startOffset', 0)),
+                        track_languages=track_langs,
+                    )
                 with resource_lock:
                     media_sessions[sid] = {'resources': {}, 'reverse': {}, 'touched': time.monotonic(), 'sourceToken': token, 'owner': None, 'item': iid, 'multiview': is_multiview, 'multiviewSlot': mv_slot}
                     if token is not None and token in internal_sources:
                         internal_sources[token]['sessionId'] = sid
-                result['mode'] = mode
-            save_track_preferences(iid, selection)
-            result.update(tracks=tracks, selection=selection, externalSubtitles=sidecar_subtitles(iid, r))
+                    pending_segs = _pending_segment_hooks.pop(sid, ())
+                if pending_segs and thumbnail_store is not None:
+                    for seg_dir, seg_pkg, seg_path, seg_start, seg_end, seg_off in pending_segs:
+                        thumbnail_store.harvest_segment_async(
+                            iid,
+                            seg_path,
+                            seg_start,
+                            seg_end,
+                            actual_start_offset=seg_off,
+                            packaging=seg_pkg,
+                            directory=seg_dir,
+                        )
+                result['mode'] = result.get('mode') or mode
+                result.setdefault('actualStartOffset', result.get('startOffset', 0))
+                if 'videoInfo' not in result and plan is not None:
+                    result['videoInfo'] = {
+                        'width': video_info['width'],
+                        'height': video_info['height'],
+                        'codec': plan['output_codec'],
+                        'sourceCodec': plan['source_codec'],
+                        'hdr': plan['output_hdr'],
+                        'sourceHdr': plan['source_hdr'],
+                        'hdrFormat': plan.get('hdr_format', video_info.get('hdrFormat', '')),
+                        'doviProfile': plan.get('dovi_profile', video_info.get('doviProfile')),
+                        'packaging': plan['packaging'],
+                        'encoder': plan['video_encoder'],
+                        'quality': plan['quality'],
+                        'targetWidth': plan['target_width'],
+                        'targetHeight': plan['target_height'],
+                    }
+            if tracks.get('scanned') or explicit_fields:
+                save_track_preferences(iid, selection)
+            result.update(
+                tracks=tracks,
+                chapters=tracks.get('chapters', []),
+                selection=selection,
+                externalSubtitles=ext_subs,
+                subtitleCapabilities={
+                    'mode': 'cues',
+                    'decoupled': True,
+                    'bitmapOverlay': True,
+                    'dualSubtitles': True,
+                    'uploadSupported': True,
+                },
+                maxConnections=_account_max_connections(),
+            )
             if next_episode:
                 result['nextEpisode'] = next_episode
             return result
         except Exception as exc:
             source = None
             if token is not None:
-                with resource_lock: source = internal_sources.pop(token, None)
+                with resource_lock:
+                    source = internal_sources.pop(token, None)
+                    _notify_source_cond(source)
             if source:
                 abort_connections(list(source.get('connections', ())))
+                _close_source_tap(source, completed_eof=False)
                 failure = source.get('source_error')
                 if failure: raise PlaybackError(failure['error'], mode=mode, code=failure['code']) from None
             if isinstance(exc, PlaybackError): raise
@@ -1380,7 +2133,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Frame-Options', 'DENY')
         if not extra or 'Content-Security-Policy' not in extra:
             self.send_header('Content-Security-Policy', "default-src 'none'; sandbox")
-        self.send_header('Cache-Control', 'no-store')
+        if not extra or 'Cache-Control' not in extra:
+            self.send_header('Cache-Control', 'no-store')
         if length is not None: self.send_header('Content-Length', str(length))
         else:
             self.send_header('Connection', 'close'); self.close_connection = True
@@ -1416,6 +2170,10 @@ class Handler(BaseHTTPRequestHandler):
             message = str(e) or 'Oynatma oturumu sona erdi.'
             payload = {'error': message, 'error_code': 'session_expired', 'code': 'session_expired'}
             try: self.send_json(payload, code)
+            except (BrokenPipeError, ConnectionResetError): pass
+            return
+        if isinstance(e, PermissionError):
+            try: self.send_json({'error': str(e) or 'Bu işlem için yetkiniz yok.', 'error_code': 'age_restricted'}, 403)
             except (BrokenPipeError, ConnectionResetError): pass
             return
         code = 400 if isinstance(e, ValueError) else (502 if isinstance(e, (RuntimeError, urllib.error.URLError, TimeoutError, http.client.HTTPException)) else 500)
@@ -1519,8 +2277,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(guide)
                 if p == '/api/catalog': return self.send_json(catalog(q))
                 if p.startswith('/api/items/'): return self.send_json(detail(p[len('/api/items/'):]))
-                if p.startswith('/api/tracks/'): return self.send_json(tracks_response(p[len('/api/tracks/'):], probe=q.get('probe') == ['1']))
-                if p.startswith('/api/subtitles/'): return self.serve_sidecar_subtitle(p[len('/api/subtitles/'):])
+                if p.startswith('/api/tracks/'): return self.send_json(tracks_response(p[len('/api/tracks/'):], probe=q.get('probe') == ['1'], force=q.get('force') == ['1']))
+                if p.startswith('/api/preview/'): return self.serve_preview(p[len('/api/preview/'):], q)
+                if p.startswith('/api/subtitles/'): return self.serve_subtitle_route(p[len('/api/subtitles/'):], q)
                 if p == '/api/playlists': return self.send_json(playlists())
                 if p == '/api/favorites':
                     with connect() as c: rows = c.execute(ITEM_SELECT + ' WHERE f.item_id IS NOT NULL ORDER BY f.created_at DESC').fetchall()
@@ -1572,6 +2331,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.is_local: return self.send_json({'error': 'Demo kaynağı yalnızca ana cihaz üzerinden açılabilir.', 'error_code': 'local_only'}, 403)
                 if get_sync_state()['syncing']: raise ValueError('Katalog güncelleniyor. Bittikten sonra tekrar deneyin.')
                 stop_all()
+                subtitle_store.clear_all()
+                _reset_thumbnail_store()
                 with profile_lock:
                     with connect() as c:
                         for table in ('items', 'categories', 'favorites', 'progress', 'playlist_items', 'media_tracks', 'track_preferences', 'profile_snapshots'): c.execute('DELETE FROM ' + table)
@@ -1584,7 +2345,9 @@ class Handler(BaseHTTPRequestHandler):
             if p == '/api/profiles' and method == 'POST':
                 name = string(d.get('name'), 60).strip()
                 if not name: raise ValueError('Profil adı boş olamaz.')
-                is_kids = bool(d.get('isKids', False))
+                raw_kids = bool(d.get('isKids', False))
+                age_limit = normalize_age_limit(d.get('ageLimit'), raw_kids)
+                is_kids = raw_kids or age_limit <= 7
                 color = str(d.get('avatarColor') or '#7C3AED')
                 if not re.fullmatch(r'#[0-9A-Fa-f]{6}', color): color = '#7C3AED'
                 raw_pin = str(d.get('pin', '')).strip()
@@ -1592,12 +2355,63 @@ class Handler(BaseHTTPRequestHandler):
                 pid = 'p_' + secrets.token_urlsafe(8)
                 with profile_lock:
                     with connect() as c:
-                        c.execute('INSERT INTO profiles VALUES(?,?,?,?,?,?)', (pid, name, color, int(is_kids), pin_hash, stamp()))
-                return self.send_json({'ok': True, 'profile': {'id': pid, 'name': name, 'avatarColor': color, 'isKids': is_kids, 'hasPin': bool(pin_hash)}}, 201)
+                        c.execute('INSERT INTO profiles(id,name,avatar_color,is_kids,pin_hash,created_at,age_limit) VALUES(?,?,?,?,?,?,?)', (pid, name, color, int(is_kids), pin_hash, stamp(), age_limit))
+                return self.send_json({'ok': True, 'profile': {'id': pid, 'name': name, 'avatarColor': color, 'isKids': is_kids, 'ageLimit': age_limit, 'hasPin': bool(pin_hash)}}, 201)
+            if p.startswith('/api/profiles/') and method == 'PATCH':
+                pid = p[len('/api/profiles/'):]
+                if not pid or '/' in pid:
+                    return self.send_json({'error': 'Profil bulunamadı.', 'error_code': 'not_found'}, 404)
+                ip = self.client_address[0]
+                key = 'pin:' + ip + ':' + pid
+                now = time.monotonic()
+                with resource_lock:
+                    attempts = [x for x in pair_attempts[key] if x > now - 300]
+                    pair_attempts[key] = attempts
+                    if len(attempts) >= 10:
+                        return self.send_json({'error': 'Çok fazla PIN denemesi. 5 dakika bekleyin.', 'error_code': 'rate_limited'}, 429)
+                with profile_lock:
+                    with connect() as c:
+                        row = c.execute('SELECT id,name,avatar_color,is_kids,pin_hash,age_limit FROM profiles WHERE id=?', (pid,)).fetchone()
+                        if not row:
+                            return self.send_json({'error': 'Profil bulunamadı.', 'error_code': 'not_found'}, 404)
+                        existing_pin_hash = row['pin_hash']
+                        if existing_pin_hash:
+                            cur_pin = str(d.get('currentPin', '')).strip()
+                            if not _verify_pin(cur_pin, existing_pin_hash):
+                                with resource_lock:
+                                    pair_attempts[key].append(time.monotonic())
+                                return self.send_json({'error': 'Mevcut profil PIN kodu hatalı.', 'error_code': 'invalid_pin'}, 403)
+                        with resource_lock:
+                            pair_attempts[key].clear()
+                        new_name = string(d.get('name'), 60).strip() if 'name' in d else row['name']
+                        if not new_name:
+                            raise ValueError('Profil adı boş olamaz.')
+                        new_color = str(d.get('avatarColor') or row['avatar_color'])
+                        if not re.fullmatch(r'#[0-9A-Fa-f]{6}', new_color):
+                            new_color = row['avatar_color']
+                        if 'ageLimit' in d or 'isKids' in d:
+                            raw_kids = bool(d.get('isKids', False))
+                            new_age = normalize_age_limit(d.get('ageLimit'), raw_kids)
+                            new_kids = raw_kids or new_age <= 7
+                        else:
+                            new_kids = bool(row['is_kids'])
+                            new_age = normalize_age_limit(row['age_limit'], new_kids)
+                        new_pin_hash = existing_pin_hash
+                        if d.get('clearPin'):
+                            new_pin_hash = ''
+                        elif str(d.get('pin', '')).strip():
+                            new_pin_hash = _hash_pin(str(d.get('pin', '')).strip())
+                        c.execute(
+                            'UPDATE profiles SET name=?, avatar_color=?, is_kids=?, pin_hash=?, age_limit=? WHERE id=?',
+                            (new_name, new_color, int(new_kids), new_pin_hash, new_age, pid),
+                        )
+                with _home_lock:
+                    _home_cache.update(rec_key=None, recommendations=None)
+                return self.send_json({'ok': True, 'profile': {'id': pid, 'name': new_name, 'avatarColor': new_color, 'isKids': new_kids, 'ageLimit': new_age, 'hasPin': bool(new_pin_hash), 'active': pid == active_profile_id()}})
             if p == '/api/profiles/switch' and method == 'POST':
                 pid = str(d.get('id', '')).strip()
                 ip = self.client_address[0]
-                key = 'pin:' + ip
+                key = 'pin:' + ip + ':' + pid
                 now = time.monotonic()
                 with resource_lock:
                     attempts = [x for x in pair_attempts[key] if x > now - 300]
@@ -1669,6 +2483,8 @@ class Handler(BaseHTTPRequestHandler):
                     changed = provider.mode != 'xtream' or any(config[k] != provider.config.get(k) for k in ('host', 'username', 'password'))
                 if changed:
                     stop_all()
+                    subtitle_store.clear_all()
+                    _reset_thumbnail_store()
                     with profile_lock:
                         with connect() as c:
                             for table in ('items', 'categories', 'favorites', 'progress', 'playlist_items', 'media_tracks', 'track_preferences', 'profile_snapshots'): c.execute('DELETE FROM ' + table)
@@ -1769,6 +2585,9 @@ class Handler(BaseHTTPRequestHandler):
             if p == '/api/track-preferences' and method == 'POST':
                 iid = str(d.get('id', '')); get_row(iid)
                 return self.send_json({'ok': True, 'selection': save_track_preferences(iid, d)})
+            if p.startswith('/api/subtitles/') and p.endswith('/upload') and method == 'POST':
+                tail = p[len('/api/subtitles/'):-len('/upload')].strip('/')
+                return self.handle_subtitle_upload(tail, d)
             if p == '/api/import' and method == 'POST': return self.import_state(d.get('data'))
             if p == '/api/devices/revoke' and method == 'POST':
                 if not self.is_local: return self.send_json({'error': 'Bu işlem yalnızca ana cihaz üzerinde kullanılabilir.', 'error_code': 'local_only'}, 403)
@@ -1835,7 +2654,24 @@ class Handler(BaseHTTPRequestHandler):
         ext['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
         raw = target.read_bytes()
         typ = mimetypes.guess_type(str(target))[0] or 'application/octet-stream'
-        self.headers_out(200, typ + ('; charset=utf-8' if typ.startswith('text/') else ''), len(raw), ext)
+        ct = typ + ('; charset=utf-8' if typ.startswith('text/') else '')
+        total_len = len(raw)
+        if typ.startswith(('video/', 'audio/')):
+            ext['Accept-Ranges'] = 'bytes'
+            rng = self.headers.get('Range', '').strip()
+            m_rng = re.fullmatch(r'bytes=(\d*)-(\d*)', rng)
+            if m_rng and total_len > 0:
+                s_str, e_str = m_rng.groups()
+                start_b = int(s_str) if s_str else max(0, total_len - int(e_str or 0))
+                end_b = int(e_str) if (s_str and e_str) else total_len - 1
+                end_b = min(end_b, total_len - 1)
+                if 0 <= start_b <= end_b:
+                    chunk = raw[start_b:end_b + 1]
+                    ext['Content-Range'] = f'bytes {start_b}-{end_b}/{total_len}'
+                    self.headers_out(206, ct, len(chunk), ext)
+                    if self.command != 'HEAD': self.wfile.write(chunk)
+                    return
+        self.headers_out(200, ct, total_len, ext)
         if self.command != 'HEAD': self.wfile.write(raw)
     def image(self, url):
         if not url: return self.send_json({'error': 'Görsel yok.', 'error_code': 'not_found'}, 404)
@@ -1879,55 +2715,317 @@ class Handler(BaseHTTPRequestHandler):
         return PlaybackError(message, code=code)
     @staticmethod
     def _ass_to_vtt(text):
-        norm = text.replace('\r\n', '\n').replace('\r', '\n')
-        in_events = False
-        start_idx, end_idx, text_idx = 1, 2, 9
-        cues = []
+        cues, _ = subtitles_mod.parse_subtitle_bytes(str(text or '').encode('utf-8'), fmt_hint='ass')
+        return subtitles_mod.cues_to_vtt(cues)
 
-        def _fmt_ts(raw_ts):
-            m = re.match(r'^\s*(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*$', raw_ts)
-            if not m:
-                return None
-            h, mi, s, frac = int(m[1]), int(m[2]), int(m[3]), m[4]
-            ms = int(frac) * (100 if len(frac) == 1 else (10 if len(frac) == 2 else 1))
-            return f'{h:02d}:{mi:02d}:{s:02d}.{ms:03d}'
+    def _resolve_local_sidecar_path(self, row, idx):
+        if provider.mode != 'local':
+            raise PermissionError('Yerel altyazı yalnızca yerel klasör modunda kullanılabilir.')
+        subs = json.loads(row['extra']).get('subtitles') or []
+        if idx < 0 or idx >= len(subs):
+            raise FileNotFoundError('Altyazı bulunamadı.')
+        root = local_media.validate_local_dir(provider.config.get('localDir', ''))
+        target = Path(subs[idx]).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise FileNotFoundError('Altyazı dosyası bulunamadı.')
+        return target
 
-        for raw_line in norm.split('\n'):
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith('[') and line.endswith(']'):
-                in_events = line.lower() == '[events]'
-                continue
-            if not in_events:
-                continue
-            low = line.lower()
-            if low.startswith('format:'):
-                fields = [f.strip().lower() for f in line.split(':', 1)[1].split(',')]
-                if 'start' in fields:
-                    start_idx = fields.index('start')
-                if 'end' in fields:
-                    end_idx = fields.index('end')
-                if 'text' in fields:
-                    text_idx = fields.index('text')
-                continue
-            if not low.startswith('dialogue:'):
-                continue
-            max_idx = max(start_idx, end_idx, text_idx)
-            parts = line.split(':', 1)[1].lstrip().split(',', max_idx)
-            if len(parts) <= max_idx:
-                continue
-            s_vtt = _fmt_ts(parts[start_idx])
-            e_vtt = _fmt_ts(parts[end_idx])
-            if not s_vtt or not e_vtt:
-                continue
-            cue = re.sub(r'\{[^}]*\}', '', parts[text_idx])
-            cue = cue.replace('\\N', '\n').replace('\\n', '\n').replace('\\h', ' ')
-            cue = re.sub(r'\n{2,}', '\n', cue).replace('-->', '->').strip()
-            if not cue:
-                continue
-            cues.append(f'{s_vtt} --> {e_vtt}\n{cue}')
-        return 'WEBVTT\n\n' + ('\n\n'.join(cues) + '\n' if cues else '')
+    def _prepare_subtitle_track(self, iid, row, track_id, sid=None):
+        """Ensure sidecar / local / direct-MP4 tracks are populated in SubtitleStore and return track_meta."""
+        norm_tid = _normalize_track_pref_value('subtitle', track_id)
+        if not isinstance(norm_tid, str) or not _SUBTITLE_PREF_RE.fullmatch(norm_tid) or norm_tid == 'off':
+            raise ValueError('Altyazı kimliği geçersiz.')
+        if norm_tid.startswith('sidecar:'):
+            idx = int(norm_tid.split(':', 1)[1])
+            target = self._resolve_local_sidecar_path(row, idx)
+            lang = subtitles_mod.normalize_language('und', target.stem)
+            subtitle_store.load_sidecar_file(iid, norm_tid, target, language=lang)
+            return norm_tid, {'id': norm_tid, 'kind': 'text', 'bitmap': False, 'supported': True, 'source': 'sidecar'}
+        if norm_tid.startswith('external:'):
+            meta = next((e for e in subtitle_store.list_external(iid) if e['id'] == norm_tid), None)
+            if meta is None:
+                raise FileNotFoundError('Harici altyazı bulunamadı.')
+            return norm_tid, meta
+
+        # Embedded stream:N
+        stream_idx = int(norm_tid.split(':', 1)[1])
+        tracks = cached_tracks(iid, fresh=False) or {'subtitles': []}
+        track_meta = next((s for s in tracks.get('subtitles', []) if s.get('id') == norm_tid or s.get('index') == stream_idx), None)
+        if track_meta:
+            codec_l = str(track_meta.get('codec') or '').strip().lower()
+            caps = subtitles_mod.subtitle_codec_capabilities(codec_l)
+            is_burnin = (
+                track_meta.get('burnInRequired') is True
+                or subtitles_mod.is_burnin_bitmap_codec(codec_l)
+                or (not codec_l and bool(track_meta.get('bitmap')))
+            )
+            if is_burnin:
+                return norm_tid, {
+                    **track_meta,
+                    'kind': 'bitmap',
+                    'bitmap': True,
+                    'overlaySupported': False,
+                    'burnInRequired': True,
+                }
+            if track_meta.get('supported') is False or caps['kind'] == 'unsupported':
+                return norm_tid, {**track_meta, 'kind': 'unsupported', 'supported': False}
+
+        # Check whether active sidetap or cache already serves this track.
+        probe_res = subtitle_store.get_cues(iid, norm_tid, since_version=0, session_id=sid, track_meta=track_meta)
+        if probe_res['complete'] or probe_res['status'] in ('streaming', 'extracting') or probe_res['totalCount'] > 0:
+            return norm_tid, track_meta
+
+        # Fast on-demand extraction for local files (text + HDMV PGS) or direct-play seekable MP4s (when maxConnections >= 2).
+        if playback is not None and playback.available:
+            src = provider.source(row, hls=False)
+            codec = (track_meta or {}).get('codec', '')
+            lang = (track_meta or {}).get('language', 'und')
+            ffmpeg_bin = _get_ffmpeg_path()
+            if isinstance(src, str) and src.startswith('local://') and ffmpeg_bin:
+                try:
+                    root = local_media.validate_local_dir(provider.config.get('localDir', ''))
+                    local_target = Path(src[len('local://'):]).resolve()
+                    if local_target.is_relative_to(root) and local_target.is_file():
+                        subtitle_store.extract_local_track(
+                            ffmpeg_bin, local_target, iid, norm_tid, stream_idx,
+                            codec=codec, language=lang, timeout=25.0,
+                        )
+                except ValueError:
+                    pass
+            elif isinstance(src, str) and src.startswith(('http://', 'https://')) and ffmpeg_bin:
+                if _account_max_connections() >= 2:
+                    ext = str(row['extension'] or '').lower()
+                    if ext in ('mp4', 'm4v', 'mov') and subtitles_mod.classify_subtitle_codec(codec) == 'text':
+                        tok = secrets.token_urlsafe(24)
+                        with resource_lock:
+                            internal_sources[tok] = {'url': src, 'touched': time.monotonic()}
+                        try:
+                            subtitle_store.extract_local_track(
+                                ffmpeg_bin,
+                                f'http://127.0.0.1:{HTTP_PORT}/internal/source/{tok}',
+                                iid, norm_tid, stream_idx,
+                                codec=codec, language=lang, timeout=15.0,
+                            )
+                        finally:
+                            with resource_lock:
+                                s_obj = internal_sources.pop(tok, None)
+                                _notify_source_cond(s_obj)
+                            if s_obj:
+                                abort_connections(list(s_obj.get('connections', ())))
+        return norm_tid, track_meta
+
+    def handle_subtitle_upload(self, iid_raw, body):
+        iid = urllib.parse.unquote(iid_raw)
+        get_row(iid)
+        filename = str(body.get('filename') or 'harici.srt').strip()[:180]
+        language = str(body.get('language') or '').strip()[:24]
+        raw_bytes = None
+        if isinstance(body.get('contentBase64'), str) and body['contentBase64']:
+            try:
+                raw_bytes = base64.b64decode(body['contentBase64'], validate=True)
+            except ValueError:
+                raise ValueError('Altyazı verisi (base64) okunamadı.') from None
+        elif isinstance(body.get('content'), str):
+            raw_bytes = body['content'].encode('utf-8')
+        else:
+            raise ValueError('Altyazı içeriği eksik.')
+        meta = subtitle_store.upload_external(iid, filename, raw_bytes, language=language)
+        meta['url'] = f'/api/subtitles/{urllib.parse.quote(iid, safe="")}/track/{urllib.parse.quote(meta["id"], safe="")}.vtt'
+        cues_data = subtitle_store.get_cues(iid, meta['id'], since_version=0)
+        return self.send_json({
+            'ok': True,
+            'track': meta,
+            'cues': cues_data['cues'],
+            'totalCount': cues_data['totalCount'],
+            'encoding': meta.get('encoding', 'utf-8'),
+        })
+
+    def serve_preview(self, raw_iid, q):
+        iid = urllib.parse.unquote(raw_iid.strip('/'))
+        if not iid or '/' in iid or not ID_RE.fullmatch(iid):
+            return self.send_json({'error': 'İçerik bulunamadı.', 'error_code': 'not_found'}, 404)
+        try:
+            row = get_row(iid)
+        except ValueError:
+            return self.send_json({'error': 'İçerik katalogda bulunamadı.', 'error_code': 'not_found'}, 404)
+
+        raw_t = (q.get('t') or [''])[0]
+        try:
+            target_sec = float(raw_t)
+        except (TypeError, ValueError):
+            return self.send_json({'error': 'Geçersiz zaman damgası.', 'error_code': 'invalid_request'}, 400)
+        if not math.isfinite(target_sec) or target_sec < 0:
+            return self.send_json({'error': 'Geçersiz zaman damgası.', 'error_code': 'invalid_request'}, 400)
+
+        sid = (q.get('sessionId') or [''])[0].strip() or None
+        session_window = None
+        if sid:
+            with resource_lock:
+                sess = media_sessions.get(sid)
+            if (
+                sess
+                and sess.get('item') == iid
+                and playback is not None
+                and callable(getattr(playback, 'get_session_media_window', None))
+            ):
+                win = playback.get_session_media_window(sid)
+                if isinstance(win, dict):
+                    session_window = win
+
+        raw_src = ''
+        if row['kind'] != 'series':
+            try:
+                raw_src = provider.source(row, hls=False)
+            except ValueError:
+                raw_src = ''
+
+        is_local = False
+        local_path = None
+        if isinstance(raw_src, str) and raw_src.startswith('local://') and provider.mode == 'local':
+            try:
+                root = local_media.validate_local_dir(provider.config.get('localDir', ''))
+                cand = Path(raw_src[len('local://'):]).resolve()
+                if cand.is_relative_to(root) and cand.is_file():
+                    is_local = True
+                    local_path = cand
+            except (ValueError, OSError):
+                pass
+
+        allow_remote = (
+            (not is_local)
+            and row['kind'] not in ('live', 'series')
+            and _account_max_connections() >= 2
+            and isinstance(raw_src, str)
+            and raw_src.startswith(('http://', 'https://'))
+        )
+        chapters = (cached_tracks(iid, fresh=False) or {}).get('chapters', [])
+
+        preview_source_url = ''
+        preview_tok = None
+        if allow_remote:
+            preview_tok = secrets.token_urlsafe(24)
+            with resource_lock:
+                internal_sources[preview_tok] = {'url': raw_src, 'touched': time.monotonic()}
+            preview_source_url = f'http://127.0.0.1:{HTTP_PORT}/internal/source/{preview_tok}'
+
+        try:
+            result = thumbnail_store.get_preview(
+                iid,
+                target_sec,
+                source_url=preview_source_url,
+                is_local=is_local,
+                local_path=local_path,
+                session_window=session_window,
+                allow_remote=allow_remote,
+                chapters=chapters,
+            )
+        finally:
+            if preview_tok is not None:
+                with resource_lock:
+                    s_obj = internal_sources.pop(preview_tok, None)
+                    _notify_source_cond(s_obj)
+                if s_obj:
+                    abort_connections(list(s_obj.get('connections', ())))
+
+        chapter_title = str(result.get('chapterTitle') or '').strip()
+        chapter_hdr = urllib.parse.quote(chapter_title, safe=' -_.,:()') if chapter_title else ''
+
+        if result.get('available') and result.get('data'):
+            data = result['data']
+            extra_hdrs = {
+                'Cache-Control': 'private, max-age=120',
+                'X-Preview-Time': str(result.get('exactTime', target_sec)),
+                'X-Preview-Source': str(result.get('source', 'cache')),
+            }
+            if chapter_hdr:
+                extra_hdrs['X-Preview-Chapter'] = chapter_hdr
+            self.headers_out(200, 'image/jpeg', len(data), extra_hdrs)
+            if self.command != 'HEAD':
+                self.wfile.write(data)
+            return
+
+        raw_reason = str(result.get('reason') or '')
+        if raw_reason == 'single_connection':
+            reason = 'single_connection'
+        elif raw_reason == 'coalesced':
+            reason = 'buffering'
+        else:
+            reason = 'unavailable'
+        self.send_response(204)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Content-Security-Policy', "default-src 'none'; sandbox")
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Preview-Reason', reason)
+        if chapter_hdr:
+            self.send_header('X-Preview-Chapter', chapter_hdr)
+        self.end_headers()
+
+    def serve_subtitle_route(self, tail, q):
+        parts = [p for p in tail.strip('/').split('/') if p]
+        if not parts or '..' in parts:
+            return self.send_json({'error': 'Altyazı adresi geçersiz.', 'error_code': 'not_found'}, 404)
+        iid = urllib.parse.unquote(parts[0])
+
+        # 0. GET /api/subtitles/{item_id}/bitmap/{track_id}/{cue_id}.png
+        if len(parts) == 4 and parts[1] == 'bitmap' and parts[3].endswith('.png'):
+            get_row(iid)
+            raw_tid = urllib.parse.unquote(parts[2])
+            cue_id = urllib.parse.unquote(parts[3][:-4])
+            if not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', cue_id) or '..' in cue_id:
+                return self.send_json({'error': 'Altyazı görsel kimliği geçersiz.', 'error_code': 'invalid_request'}, 400)
+            norm_tid = _normalize_track_pref_value('subtitle', raw_tid)
+            if not isinstance(norm_tid, str) or not _SUBTITLE_PREF_RE.fullmatch(norm_tid) or norm_tid == 'off':
+                return self.send_json({'error': 'Altyazı kimliği geçersiz.', 'error_code': 'invalid_request'}, 400)
+            png = subtitle_store.get_bitmap(iid, norm_tid, cue_id)
+            if png is None:
+                return self.send_json({'error': 'Altyazı görseli bulunamadı.', 'error_code': 'not_found'}, 404)
+            self.headers_out(200, 'image/png', len(png), {'Cache-Control': 'private, max-age=300'})
+            if self.command != 'HEAD':
+                self.wfile.write(png)
+            return
+
+        # 1. GET /api/subtitles/{item_id}/cues?track={track_id}&since={version}&sessionId={sid}
+        if len(parts) == 2 and parts[1] == 'cues':
+            row = get_row(iid)
+            raw_track = (q.get('track') or [''])[0]
+            sid = (q.get('sessionId') or [None])[0] or None
+            try:
+                since = max(0, int((q.get('since') or ['0'])[0] or 0))
+            except ValueError:
+                since = 0
+            try:
+                norm_tid, track_meta = self._prepare_subtitle_track(iid, row, raw_track, sid=sid)
+            except PermissionError as err:
+                return self.send_json({'error': str(err), 'error_code': 'forbidden'}, 403)
+            except FileNotFoundError as err:
+                return self.send_json({'error': str(err), 'error_code': 'not_found'}, 404)
+            payload = subtitle_store.get_cues(iid, norm_tid, since_version=since, session_id=sid, track_meta=track_meta)
+            return self.send_json(payload)
+
+        # 2. GET /api/subtitles/{item_id}/track/{track_id}.vtt
+        if len(parts) == 3 and parts[1] == 'track' and parts[2].endswith('.vtt'):
+            row = get_row(iid)
+            raw_tid = urllib.parse.unquote(parts[2][:-4])
+            sid = (q.get('sessionId') or [None])[0] or None
+            try:
+                norm_tid, _ = self._prepare_subtitle_track(iid, row, raw_tid, sid=sid)
+            except PermissionError as err:
+                return self.send_json({'error': str(err), 'error_code': 'forbidden'}, 403)
+            except FileNotFoundError as err:
+                return self.send_json({'error': str(err), 'error_code': 'not_found'}, 404)
+            vtt = subtitle_store.export_vtt(iid, norm_tid, session_id=sid).encode('utf-8')
+            self.headers_out(200, 'text/vtt; charset=utf-8', len(vtt))
+            if self.command != 'HEAD':
+                self.wfile.write(vtt)
+            return
+
+        # 3. Legacy sidecar route: GET /api/subtitles/{item_id}/{idx}.vtt
+        if len(parts) == 2 and parts[1].endswith('.vtt'):
+            return self.serve_sidecar_subtitle(tail)
+
+        return self.send_json({'error': 'Altyazı adresi geçersiz.', 'error_code': 'not_found'}, 404)
 
     def serve_sidecar_subtitle(self, tail):
         parts = tail.strip('/').split('/')
@@ -1941,31 +3039,16 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.send_json({'error': 'Altyazı dizini geçersiz.', 'error_code': 'not_found'}, 404)
         r = get_row(iid)
-        subs = json.loads(r['extra']).get('subtitles') or []
-        if idx < 0 or idx >= len(subs):
-            return self.send_json({'error': 'Altyazı bulunamadı.', 'error_code': 'not_found'}, 404)
-        root = local_media.validate_local_dir(provider.config.get('localDir', ''))
-        target = Path(subs[idx]).resolve()
-        if not target.is_relative_to(root) or not target.is_file():
-            return self.send_json({'error': 'Altyazı dosyası bulunamadı.', 'error_code': 'not_found'}, 404)
-        max_sub_bytes = 2 * 1024 * 1024
-        with target.open('rb') as f:
-            raw_bytes = f.read(max_sub_bytes + 1)
-        if len(raw_bytes) > max_sub_bytes:
-            raw_bytes = raw_bytes[:max_sub_bytes]
-            while raw_bytes and 0x80 <= raw_bytes[-1] <= 0xBF:
-                raw_bytes = raw_bytes[:-1]
-            if raw_bytes and raw_bytes[-1] >= 0xC0:
-                raw_bytes = raw_bytes[:-1]
         try:
-            text = raw_bytes.decode('utf-8-sig')
-        except UnicodeDecodeError:
-            text = raw_bytes.decode('cp1254', errors='replace')
-        if target.suffix.lower() in ('.ass', '.ssa'):
-            text = self._ass_to_vtt(text)
-        elif not text.lstrip().startswith('WEBVTT'):
-            text = 'WEBVTT\n\n' + re.sub(r'(\d{2}:\d{2}:\d{2}),(\d{3})', r'\1.\2', text.replace('\r\n', '\n'))
-        out = text.encode('utf-8')
+            target = self._resolve_local_sidecar_path(r, idx)
+        except PermissionError as err:
+            return self.send_json({'error': str(err), 'error_code': 'forbidden'}, 403)
+        except FileNotFoundError as err:
+            return self.send_json({'error': str(err), 'error_code': 'not_found'}, 404)
+        track_id = f'sidecar:{idx}'
+        lang = subtitles_mod.normalize_language('und', target.stem)
+        subtitle_store.load_sidecar_file(iid, track_id, target, language=lang)
+        out = subtitle_store.export_vtt(iid, track_id).encode('utf-8')
         self.headers_out(200, 'text/vtt; charset=utf-8', len(out))
         if self.command != 'HEAD':
             self.wfile.write(out)
@@ -2016,100 +3099,241 @@ class Handler(BaseHTTPRequestHandler):
         hdr = {}
         for k in ('Range', 'If-Range'):
             if self.headers.get(k): hdr[k] = self.headers[k]
-        try: upstream = remote(url, timeout=30, headers=hdr)
-        except urllib.error.HTTPError as e:
-            e.close()
-            if e.code == 416:
-                return self.send_json({'error': 'Bu zaman aralığı sunucu tarafından desteklenmiyor.', 'error_code': 'range_not_satisfiable'}, 416)
-            raise self.source_failure(_http_error_message(e.code), 'upstream_unavailable', sid, source_token) from None
-        except ValueError as e:
-            raise self.source_failure(str(e) or 'Geçersiz yayın adresi.', 'upstream_unavailable', sid, source_token) from None
-        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError):
-            raise self.source_failure('IPTV video sunucusuna ulaşılamadı. Daha sonra yeniden deneyin.', 'upstream_unavailable', sid, source_token) from None
-        with upstream as r:
+        handoff_gen = None
+        proxy_cond = None
+        source_owner = None
+        counted_active = False
+        upstream_eof = False
+        if source_token and not sid:
             with resource_lock:
-                owner = media_sessions.get(sid) if sid else internal_sources.get(source_token)
-                if (sid or source_token) and owner is None:
+                source_owner = internal_sources.get(source_token)
+                if source_owner is None:
+                    return self.send_json({'error': 'Oynatma oturumu sona erdi.', 'error_code': 'session_expired', 'code': 'session_expired'}, 410)
+                handoff_gen = source_owner.get('proxyGen', 0) + 1
+                source_owner['proxyGen'] = handoff_gen
+                proxy_cond = source_owner.setdefault('proxyCond', threading.Condition(resource_lock))
+                old_conns = list(source_owner.get('connections', ()))
+                source_owner['connections'] = set()
+            if old_conns:
+                abort_connections(old_conns)
+            deadline = time.monotonic() + 0.5
+            with proxy_cond:
+                while True:
+                    cur = internal_sources.get(source_token)
+                    if cur is None:
+                        return self.send_json({'error': 'Oynatma oturumu sona erdi.', 'error_code': 'session_expired', 'code': 'session_expired'}, 410)
+                    if cur.get('proxyGen') != handoff_gen:
+                        self.close_connection = True
+                        return
+                    if cur.get('activeProxies', 0) <= 0:
+                        # Give the upstream peer a brief TCP FIN/RST teardown beat
+                        # after an aborted stream so strict maxConnections=1 servers
+                        # release the prior slot before the next SYN arrives.
+                        settle_rem = (cur.get('lastAbortedAt', 0.0) + 0.015) - time.monotonic()
+                        if settle_rem <= 0:
+                            break
+                        rem = min(settle_rem, deadline - time.monotonic())
+                        if rem <= 0:
+                            break
+                        proxy_cond.wait(rem)
+                        continue
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    proxy_cond.wait(rem)
+                cur = internal_sources.get(source_token)
+                if cur is None:
+                    return self.send_json({'error': 'Oynatma oturumu sona erdi.', 'error_code': 'session_expired', 'code': 'session_expired'}, 410)
+                if cur.get('proxyGen') != handoff_gen:
+                    self.close_connection = True
+                    return
+                source_owner = cur
+                source_owner['activeProxies'] = source_owner.get('activeProxies', 0) + 1
+                counted_active = True
+
+        def _is_source_stale():
+            if not (source_token and not sid):
+                return False
+            with resource_lock:
+                cur_src = internal_sources.get(source_token)
+                return cur_src is None or cur_src.get('proxyGen') != handoff_gen
+
+        try:
+            try: upstream = remote(url, timeout=30, headers=hdr)
+            except urllib.error.HTTPError as e:
+                e.close()
+                if _is_source_stale():
+                    self.close_connection = True
+                    return
+                if e.code == 416:
+                    return self.send_json({'error': 'Bu zaman aralığı sunucu tarafından desteklenmiyor.', 'error_code': 'range_not_satisfiable'}, 416)
+                raise self.source_failure(_http_error_message(e.code), 'upstream_unavailable', sid, source_token) from None
+            except ValueError as e:
+                if _is_source_stale():
+                    self.close_connection = True
+                    return
+                raise self.source_failure(str(e) or 'Geçersiz yayın adresi.', 'upstream_unavailable', sid, source_token) from None
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError):
+                if _is_source_stale():
+                    self.close_connection = True
+                    return
+                raise self.source_failure('IPTV video sunucusuna ulaşılamadı. Daha sonra yeniden deneyin.', 'upstream_unavailable', sid, source_token) from None
+            with upstream as r:
+                expired = False
+                superseded = False
+                with resource_lock:
+                    owner = media_sessions.get(sid) if sid else internal_sources.get(source_token)
+                    if (sid or source_token) and owner is None:
+                        expired = True
+                    elif source_token and not sid and owner.get('proxyGen', 0) != handoff_gen:
+                        superseded = True
+                    else:
+                        if owner is not None:
+                            # Completed responses are discarded on the next request to bound bookkeeping.
+                            owner['connections'] = {x for x in owner.get('connections', ()) if not x.closed}
+                            owner['connections'].add(r)
+                        tap = owner.get('mkvTap') if isinstance(owner, dict) else None
+                if expired:
                     abort_connections([r])
                     return self.send_json({'error': 'Oynatma oturumu sona erdi.', 'error_code': 'session_expired', 'code': 'session_expired'}, 410)
-                if owner is not None:
-                    # Completed responses are discarded on the next request to bound bookkeeping.
-                    owner['connections'] = {x for x in owner.get('connections', ()) if not x.closed}
-                    owner['connections'].add(r)
-            typ = (r.headers.get('Content-Type') or '').split(';')[0].strip() or 'application/octet-stream'
-            if typ.lower() in ('text/html', 'application/xhtml+xml', 'image/svg+xml'):
+                if superseded:
+                    abort_connections([r])
+                    self.close_connection = True
+                    return
+                conn_id = object()
+                tap_open = False
                 try:
-                    has_body = bool(r.read(1))
-                except (http.client.HTTPException, OSError, TimeoutError):
-                    has_body = False
-                if not has_body:
-                    raise self.source_failure('IPTV sağlayıcısı bu içerik için video göndermiyor (boş yanıt). Daha sonra yeniden deneyin.', 'upstream_empty', sid, source_token)
-                raise self.source_failure('IPTV sağlayıcısı video yerine bir hata sayfası döndürdü. Daha sonra yeniden deneyin.', 'upstream_unavailable', sid, source_token)
-            final_url = r.geturl()
-            is_hls = 'mpegurl' in typ.lower() or urllib.parse.urlsplit(final_url).path.endswith('.m3u8')
-            if sid and is_hls:
-                try:
-                    content = r.read(3 * 1024 * 1024 + 1)
-                    if len(content) > 3 * 1024 * 1024: raise self.source_failure('Yayın listesi çok büyük.', 'upstream_unavailable', sid, source_token)
-                    content = _gunzip_limited(content, 3 * 1024 * 1024, r.headers.get('Content-Encoding', ''))
-                except PlaybackError:
-                    raise
-                except (http.client.HTTPException, OSError, TimeoutError, zlib.error, EOFError, ValueError):
-                    raise self.source_failure('IPTV yayın listesi okunamadı. Daha sonra yeniden deneyin.', 'upstream_unavailable', sid, source_token) from None
-                text = content.decode('utf-8-sig', errors='replace')
-                if not text.lstrip().startswith('#EXTM3U'): raise self.source_failure('Sunucu geçerli bir HLS yayını göndermedi.', 'upstream_unavailable', sid, source_token)
-                def rewrite(match): return 'URI="' + resource_for(sid, urllib.parse.urljoin(final_url, match[1])) + '"'
-                lines = []
-                for line in text.splitlines():
-                    if line.startswith('#'): lines.append(re.sub(r'URI="([^"]+)"', rewrite, line))
-                    elif line.strip(): lines.append(resource_for(sid, urllib.parse.urljoin(final_url, line.strip())))
-                    else: lines.append(line)
-                b = ('\n'.join(lines) + '\n').encode()
-                self.headers_out(200, 'application/vnd.apple.mpegurl', len(b))
-                if self.command != 'HEAD': self.wfile.write(b)
-                return
-            extra = {k: r.headers[k] for k in ('Content-Range', 'Accept-Ranges', 'ETag', 'Last-Modified') if r.headers.get(k)}
-            length = r.headers.get('Content-Length')
-            try:
-                first_block = r.read(1) if self.command != 'HEAD' else b''
-            except (http.client.HTTPException, OSError, TimeoutError):
-                raise self.source_failure('IPTV video sunucusuna ulaşılamadı. Daha sonra yeniden deneyin.', 'upstream_unavailable', sid, source_token) from None
-            if self.command != 'HEAD' and not first_block:
-                raise self.source_failure('IPTV sağlayıcısı bu içerik için video göndermiyor (boş yanıt). Daha sonra yeniden deneyin.', 'upstream_empty', sid, source_token)
-            self.headers_out(r.status, typ, length, extra)
-            if self.command == 'HEAD': return
-            try:
-                self.wfile.write(first_block)
-                while True:
-                    if sid:
-                        with resource_lock:
-                            session = media_sessions.get(sid)
-                            if not session: break
-                            session['touched'] = time.monotonic()
-                    elif source_token:
+                    typ = (r.headers.get('Content-Type') or '').split(';')[0].strip() or 'application/octet-stream'
+                    if typ.lower() in ('text/html', 'application/xhtml+xml', 'image/svg+xml'):
+                        try:
+                            has_body = bool(r.read(1))
+                        except (http.client.HTTPException, OSError, TimeoutError):
+                            has_body = False
+                        if _is_source_stale():
+                            self.close_connection = True
+                            return
+                        if not has_body:
+                            raise self.source_failure('IPTV sağlayıcısı bu içerik için video göndermiyor (boş yanıt). Daha sonra yeniden deneyin.', 'upstream_empty', sid, source_token)
+                        raise self.source_failure('IPTV sağlayıcısı video yerine bir hata sayfası döndürdü. Daha sonra yeniden deneyin.', 'upstream_unavailable', sid, source_token)
+                    final_url = r.geturl()
+                    is_hls = 'mpegurl' in typ.lower() or urllib.parse.urlsplit(final_url).path.endswith('.m3u8')
+                    if sid and is_hls:
+                        try:
+                            content = r.read(3 * 1024 * 1024 + 1)
+                            if len(content) > 3 * 1024 * 1024: raise self.source_failure('Yayın listesi çok büyük.', 'upstream_unavailable', sid, source_token)
+                            content = _gunzip_limited(content, 3 * 1024 * 1024, r.headers.get('Content-Encoding', ''))
+                        except PlaybackError:
+                            raise
+                        except (http.client.HTTPException, OSError, TimeoutError, zlib.error, EOFError, ValueError):
+                            raise self.source_failure('IPTV yayın listesi okunamadı. Daha sonra yeniden deneyin.', 'upstream_unavailable', sid, source_token) from None
+                        text = content.decode('utf-8-sig', errors='replace')
+                        if not text.lstrip().startswith('#EXTM3U'): raise self.source_failure('Sunucu geçerli bir HLS yayını göndermedi.', 'upstream_unavailable', sid, source_token)
+                        def rewrite(match): return 'URI="' + resource_for(sid, urllib.parse.urljoin(final_url, match[1])) + '"'
+                        lines = []
+                        for line in text.splitlines():
+                            if line.startswith('#'): lines.append(re.sub(r'URI="([^"]+)"', rewrite, line))
+                            elif line.strip(): lines.append(resource_for(sid, urllib.parse.urljoin(final_url, line.strip())))
+                            else: lines.append(line)
+                        b = ('\n'.join(lines) + '\n').encode()
+                        self.headers_out(200, 'application/vnd.apple.mpegurl', len(b))
+                        if self.command != 'HEAD': self.wfile.write(b)
+                        return
+                    extra = {k: r.headers[k] for k in ('Content-Range', 'Accept-Ranges', 'ETag', 'Last-Modified') if r.headers.get(k)}
+                    length = r.headers.get('Content-Length')
+                    try:
+                        first_block = r.read(1) if self.command != 'HEAD' else b''
+                    except (http.client.HTTPException, OSError, TimeoutError):
+                        if _is_source_stale():
+                            self.close_connection = True
+                            return
+                        raise self.source_failure('IPTV video sunucusuna ulaşılamadı. Daha sonra yeniden deneyin.', 'upstream_unavailable', sid, source_token) from None
+                    if self.command != 'HEAD' and not first_block:
+                        if _is_source_stale():
+                            self.close_connection = True
+                            return
+                        raise self.source_failure('IPTV sağlayıcısı bu içerik için video göndermiyor (boş yanıt). Daha sonra yeniden deneyin.', 'upstream_empty', sid, source_token)
+                    self.headers_out(r.status, typ, length, extra)
+                    if self.command == 'HEAD':
+                        upstream_eof = True
+                        return
+                    expected_len = None
+                    if length is not None:
+                        with contextlib.suppress(ValueError):
+                            expected_len = int(length)
+                    bytes_read = len(first_block)
+                    req_start = None
+                    if r.status == 200:
+                        req_start = 0
+                    elif r.status == 206:
+                        cr_match = re.search(r'bytes\s+(\d+)-', r.headers.get('Content-Range') or '', re.IGNORECASE)
+                        if cr_match:
+                            with contextlib.suppress(ValueError):
+                                req_start = int(cr_match.group(1))
+                    if tap is not None and tap.active and not tap.is_not_mkv and req_start is not None:
+                        with contextlib.suppress(Exception):
+                            tap.open_stream(conn_id, req_start)
+                            tap_open = True
+                    try:
+                        self.wfile.write(first_block)
+                        if tap_open and tap.active and not tap.is_not_mkv:
+                            with contextlib.suppress(Exception):
+                                tap.submit_chunk(conn_id, first_block)
                         while True:
-                            with resource_lock:
-                                source = internal_sources.get(source_token)
-                                if not source:
-                                    flow_sid = None
-                                    stopped = True
-                                else:
-                                    source['touched'] = time.monotonic()
-                                    flow_sid = source.get('sessionId')
-                                    stopped = False
-                            if stopped:
-                                return
-                            if not flow_sid or playback is None or not callable(getattr(playback, 'wait_unpaused', None)):
+                            if sid:
+                                with resource_lock:
+                                    session = media_sessions.get(sid)
+                                    if not session: break
+                                    session['touched'] = time.monotonic()
+                            elif source_token:
+                                while True:
+                                    with resource_lock:
+                                        source = internal_sources.get(source_token)
+                                        if not source or source.get('proxyGen') != handoff_gen:
+                                            flow_sid = None
+                                            stopped = True
+                                        else:
+                                            source['touched'] = time.monotonic()
+                                            flow_sid = source.get('sessionId')
+                                            stopped = False
+                                    if stopped:
+                                        return
+                                    if not flow_sid or playback is None or not callable(getattr(playback, 'wait_unpaused', None)):
+                                        break
+                                    if playback.wait_unpaused(flow_sid, timeout=0.5) is not False:
+                                        break
+                            # Forward available bytes without waiting for a full 128 KiB
+                            # block, especially on slower live feeds.
+                            block = r.read1(64 * 1024) if hasattr(r, 'read1') else r.read(64 * 1024)
+                            if not block:
+                                if (expected_len is None or bytes_read >= expected_len) and not _is_source_stale():
+                                    upstream_eof = True
                                 break
-                            if playback.wait_unpaused(flow_sid, timeout=0.5) is not False:
-                                break
-                    # Forward available bytes without waiting for a full 128 KiB
-                    # block, especially on slower live feeds.
-                    block = r.read1(64 * 1024) if hasattr(r, 'read1') else r.read(64 * 1024)
-                    if not block: break
-                    self.wfile.write(block)
-            except (http.client.HTTPException, OSError, TimeoutError):
-                return
+                            bytes_read += len(block)
+                            self.wfile.write(block)
+                            if tap_open and tap.active and not tap.is_not_mkv:
+                                with contextlib.suppress(Exception):
+                                    tap.submit_chunk(conn_id, block)
+                    except (http.client.HTTPException, OSError, TimeoutError):
+                        return
+                finally:
+                    if tap_open and tap is not None:
+                        with contextlib.suppress(Exception):
+                            tap.end_stream(conn_id)
+                    abort_connections([r])
+                    if owner is not None:
+                        with resource_lock:
+                            conns = owner.get('connections')
+                            if isinstance(conns, set):
+                                conns.discard(r)
+        finally:
+            if counted_active:
+                with resource_lock:
+                    if source_owner is not None:
+                        if not upstream_eof:
+                            source_owner['lastAbortedAt'] = time.monotonic()
+                        source_owner['activeProxies'] = max(0, source_owner.get('activeProxies', 0) - 1)
+                    if proxy_cond is not None:
+                        proxy_cond.notify_all()
     def media(self, p):
         parts = p.strip('/').split('/')
         if len(parts) < 3: raise ValueError('Yayın adresi geçersiz.')
@@ -2128,7 +3352,12 @@ class Handler(BaseHTTPRequestHandler):
             stop_session(sid)
             return self.send_json({'error': 'Oynatma oturumu sona erdi.', 'error_code': 'session_expired', 'code': 'session_expired'}, 410)
         except (ValueError, FileNotFoundError): return self.send_json({'error': 'Yayın parçası hazırlanıyor veya oturum sona erdi.', 'error_code': 'segment_not_ready'}, 404)
-        typ = 'application/vnd.apple.mpegurl' if path.suffix == '.m3u8' else ('text/vtt; charset=utf-8' if path.suffix == '.vtt' else 'video/mp2t')
+        typ = (
+            'application/vnd.apple.mpegurl' if path.suffix == '.m3u8' else
+            'text/vtt; charset=utf-8' if path.suffix == '.vtt' else
+            'video/mp4' if path.suffix in ('.mp4', '.m4s') else
+            'video/mp2t'
+        )
         # Segments are immutable for their opaque session. Stream them instead
         # of allocating an entire high bitrate segment in every request thread.
         try:
@@ -2207,9 +3436,13 @@ def merge_state_dict(data):
                     pref = r.get('data', '{}')
                     if isinstance(pref, str): pref = json.loads(pref)
                     if not isinstance(pref, dict): raise ValueError('Yedekteki parça seçimi geçersiz.')
-                    checks = {'audio': r'(?:auto|stream:[0-9]{1,5})', 'subtitle': r'(?:off|stream:[0-9]{1,5})',
-                              'clientAudio': r'(?:auto|hls:[0-9]{1,5}|native:[0-9]{1,5})', 'clientSubtitle': r'(?:off|hls:[0-9]{1,5}|native:[0-9]{1,5})'}
-                    if any(value is not None and (key not in checks or not isinstance(value, str) or not re.fullmatch(checks[key], value)) for key, value in pref.items()):
+                    checks = {
+                        'audio': _AUDIO_PREF_RE,
+                        'subtitle': _SUBTITLE_PREF_RE,
+                        'clientAudio': _CLIENT_AUDIO_PREF_RE,
+                        'clientSubtitle': _CLIENT_SUBTITLE_PREF_RE,
+                    }
+                    if any(value is not None and (key not in checks or not isinstance(value, str) or not checks[key].fullmatch(value)) for key, value in pref.items()):
                         raise ValueError('Yedekteki parça seçimi geçersiz.')
                     if pref.get('audio', 'auto') is None or pref.get('subtitle', 'off') is None: raise ValueError('Parça seçimi boş olamaz.')
                     if is_newer(c, 'track_preferences', r['item_id'], updated):
@@ -2247,7 +3480,12 @@ def run_server(
         ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
     except (ImportError, RuntimeError):
         pass
-    playback = PlaybackManager(DATA, ffmpeg_path)
+    playback = PlaybackManager(
+        DATA,
+        ffmpeg_path,
+        on_session_cleanup=_on_playback_session_cleanup,
+        on_segment_ready=_on_playback_segment_ready,
+    )
     server = ThreadingHTTPServer((host, int(port)), Handler)
     server.daemon_threads = True
     HTTP_PORT = int(server.server_address[1])
@@ -2296,6 +3534,9 @@ def run_server(
         stop_event.set()
         stop_all()
         playback.close()
+        subtitle_store.clear_all()
+        if thumbnail_store is not None:
+            thumbnail_store.close()
         server.server_close()
         with contextlib.suppress(OSError):
             if (DATA / 'server.pid').read_text(encoding='utf-8', errors='replace').strip() == str(os.getpid()):

@@ -22,13 +22,50 @@ window.MavieSports = (() => {
   const searchable = text => String(text).toLocaleLowerCase('tr-TR').normalize('NFD')
     .replace(/\p{M}/gu, '').replace(/ı/g, 'i');
 
+  function parseMinutes(hhmm) {
+    const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return NaN;
+    const h = Number(m[1]), mi = Number(m[2]);
+    if (h < 0 || h > 23 || mi < 0 || mi > 59) return NaN;
+    return h * 60 + mi;
+  }
+
+  function liveWindowMinutes(event) {
+    const sp = searchable(event?.sport || '');
+    if (sp.includes('basket')) return 130;
+    if (sp.includes('tenis') || sp.includes('tennis')) return 165;
+    if (sp.includes('voley')) return 110;
+    if (sp.includes('formula') || sp.includes('motor')) return 120;
+    return 115;
+  }
+
+  function isLiveNow(event, selected, today, now = new Date()) {
+    if (!event) return false;
+    if (event.isLive === true || event.live === true) return true;
+    if (/^(live|canli|canlı|playing|in_progress)$/i.test(String(event.status || '').trim())) return true;
+    if (selected !== today) return false;
+    const startMins = parseMinutes(event.time);
+    const nowMins = parseMinutes(clock.format(now));
+    if (!Number.isFinite(startMins) || !Number.isFinite(nowMins)) return false;
+    const endMins = parseMinutes(event.endTime);
+    if (Number.isFinite(endMins) && endMins > startMins) {
+      return nowMins >= startMins && nowMins < endMins;
+    }
+    const diff = nowMins - startMins;
+    return diff >= 0 && diff <= liveWindowMinutes(event);
+  }
+
   function spotlight(events, selected, today, now = new Date()) {
     if (selected < today) return null;
     const cutoff = clock.format(new Date(now.getTime() - 120 * 60000));
     const current = clock.format(now);
-    const relevant = selected === today ? events.filter(event => event.time >= (cutoff <= current ? cutoff : '00:00')) : events;
-    const rank = event => Number(event.featured);
+    const relevant = selected === today ? events.filter(event => isLiveNow(event, selected, today, now) || event.time >= (cutoff <= current ? cutoff : '00:00')) : events;
+    const rank = event => (isLiveNow(event, selected, today, now) ? 4 : 0) + (event.featured ? 2 : 0);
     return relevant.reduce((best,event) => !best || rank(event) > rank(best) ? event : best,null);
+  }
+
+  function liveBadgeHtml() {
+    return '<span class="live-now-badge"><span class="live-now-dot" aria-hidden="true"></span>ŞİMDİ OYNUYOR</span>';
   }
 
   function broadcastButtons(event, channels) {
@@ -40,9 +77,9 @@ window.MavieSports = (() => {
     }).join('');
   }
 
-  function program(event, channels) {
-    return `<li class="sports-event">
-      <time>${esc(event.time)}</time><div class="sports-event-text"><small>${esc(event.sport)}${event.league ? ' · '+esc(event.league) : ''}</small>
+  function program(event, channels, liveNow = false) {
+    return `<li class="sports-event${liveNow ? ' is-live' : ''}">
+      <time>${esc(event.time)}</time><div class="sports-event-text"><div class="sports-event-meta"><small>${esc(event.sport)}${event.league ? ' · '+esc(event.league) : ''}</small>${liveNow ? liveBadgeHtml() : ''}</div>
       <h3>${esc(event.title)}</h3></div><div class="sports-channels">${broadcastButtons(event,channels)}</div>
     </li>`;
   }
@@ -82,8 +119,11 @@ window.MavieSports = (() => {
     const {events, channels} = guide;
     const activeSource = guide.sourceType || 'sporekrani';
     remember(Object.values(channels));
+    const now = new Date();
     const sports = [...new Set(events.map(event => event.sport))].sort((a,b) => a.localeCompare(b,'tr'));
-    const hero = spotlight(events,selected,today);
+    const liveIds = new Set(events.filter(ev => isLiveNow(ev, selected, today, now)).map(ev => ev.id));
+    const hero = spotlight(events,selected,today,now);
+    const heroIsLive = Boolean(hero && liveIds.has(hero.id));
     const sourceSwitch = guide.hasEpg
       ? `<div class="sports-tabs" aria-label="Rehber kaynağı" style="margin-bottom:12px;">
           <a class="button small ${activeSource === 'sporekrani' ? '' : 'secondary'}" href="#sports?date=${selected}&source=sporekrani">Spor Ekranı</a>
@@ -95,8 +135,8 @@ window.MavieSports = (() => {
       : 'Yayın bilgileri · Spor Ekranı (Türkiye saati · Europe/Istanbul) · Kanala tıklayıp IPTV’den anında izle';
 
     body.innerHTML = `${sourceSwitch}${guide.stale ? '<p class="sports-stale">Son alınan yayın akışı gösteriliyor.</p>' : ''}
-      ${hero ? `<article class="sports-spotlight">
-        <div><span class="sports-kicker">ÖNE ÇIKAN KARŞILAŞMA</span><h2>${esc(hero.title)}</h2>
+      ${hero ? `<article class="sports-spotlight${heroIsLive ? ' is-live' : ''}">
+        <div><div class="sports-spotlight-top"><span class="sports-kicker">ÖNE ÇIKAN KARŞILAŞMA</span>${heroIsLive ? liveBadgeHtml() : ''}</div><h2>${esc(hero.title)}</h2>
         <p>${esc(hero.time)} · ${esc(hero.league || hero.sport)}</p>
         <div class="sports-channels">${broadcastButtons(hero,channels)}</div></div>
       </article>` : ''}
@@ -106,6 +146,7 @@ window.MavieSports = (() => {
         ${events.length ? `<div class="sports-filter">
           <label class="sports-search">${icon('search')}<input type="search" aria-label="Maç, takım veya kanal ara" placeholder="Maç, takım veya kanal ara"></label>
           <div class="sports-tabs" aria-label="Spor türü"><button type="button" aria-pressed="true">Tümü</button>
+          ${liveIds.size ? `<button type="button" class="live-filter-btn" data-live-only="1" aria-pressed="false"><span class="live-now-dot" aria-hidden="true"></span>Şimdi Oynuyor (${liveIds.size})</button>` : ''}
           ${sports.map(sport => `<button type="button" data-sport="${esc(sport)}" aria-pressed="false">${esc(sport)}</button>`).join('')}</div>
         </div>` : ''}
         <ul class="sports-events"></ul><p class="sports-status sports-empty" hidden></p>
@@ -116,11 +157,12 @@ window.MavieSports = (() => {
     const list = body.querySelector('.sports-events');
     const empty = body.querySelector('.sports-empty');
     let sport = '';
+    let liveOnly = false;
     function filter() {
       const query = searchable(search?.value.trim() || '');
-      const results = events.filter(event => (!sport || event.sport === sport) &&
+      const results = events.filter(event => (!liveOnly || liveIds.has(event.id)) && (!sport || event.sport === sport) &&
         (!query || searchable([event.title,event.league,event.sport,...event.channels].join(' ')).includes(query)));
-      list.innerHTML = results.map(event => program(event,channels)).join('');
+      list.innerHTML = results.map(event => program(event,channels,liveIds.has(event.id))).join('');
       empty.hidden = !!results.length;
       empty.textContent = !guide.configured
         ? 'Henüz bir XMLTV yayın rehberi (EPG) adresi bağlanmadı. Ayarlar bölümünden M3U veya EPG URL ekleyebilirsin.'
@@ -129,11 +171,12 @@ window.MavieSports = (() => {
     search?.addEventListener('input',filter);
     const tabs = [...body.querySelectorAll('.sports-tabs button')];
     for (const tab of tabs) tab.onclick = () => {
-      sport = tab.dataset.sport || '';
+      liveOnly = tab.dataset.liveOnly === '1';
+      sport = liveOnly ? '' : (tab.dataset.sport || '');
       tabs.forEach(item => item.setAttribute('aria-pressed', String(item === tab)));
       filter();
     };
     filter();
   }
-  return {render};
+  return {render, isLiveNow};
 })();

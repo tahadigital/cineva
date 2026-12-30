@@ -355,7 +355,7 @@ class ProfilesAndLocalHTTPTests(unittest.TestCase):
             server.initialize()
             pin_hash = server._hash_pin('1234')
             with server.connect() as c:
-                c.execute('INSERT INTO profiles VALUES(?,?,?,?,?,?)', ('p_lock', 'Locked', '#7C3AED', 0, pin_hash, server.stamp()))
+                c.execute('INSERT INTO profiles(id,name,avatar_color,is_kids,pin_hash,created_at,age_limit) VALUES(?,?,?,?,?,?,?)', ('p_lock', 'Locked', '#7C3AED', 0, pin_hash, server.stamp(), 18))
             entered = threading.Event()
             release = threading.Event()
             orig_verify = server._verify_pin
@@ -419,6 +419,55 @@ class ProfilesAndLocalHTTPTests(unittest.TestCase):
             self.assertIn('00:00:01.250 --> 00:00:03.500', txt)
             self.assertIn('Merhaba\nDünya', txt)
             self.assertNotIn('{\\i1}', txt)
+
+    def test_9_profile_edit_pin_and_tiered_age_limits(self):
+        # Create a 13+ profile with PIN and verify PATCH edit + tiered age filter + /api/play guard
+        code, _, created = self.req('POST', '/api/profiles', {
+            'name': 'Genç',
+            'avatarColor': '#06B6D4',
+            'ageLimit': 13,
+            'pin': '4321',
+        })
+        self.assertEqual(code, 201)
+        pid = created['profile']['id']
+        self.assertEqual(created['profile']['ageLimit'], 13)
+        self.assertFalse(created['profile']['isKids'])
+        self.assertTrue(created['profile']['hasPin'])
+
+        # Editing a PIN-protected profile without currentPin must return 403
+        code_bad, _, err_bad = self.req('PATCH', f'/api/profiles/{pid}', {'name': 'Hatalı', 'currentPin': '0000'})
+        self.assertEqual(code_bad, 403)
+        self.assertEqual(err_bad.get('error_code'), 'invalid_pin')
+
+        # Editing with valid currentPin updates name, ageLimit (7+ -> isKids=True), and clears PIN
+        code_ok, _, upd = self.req('PATCH', f'/api/profiles/{pid}', {
+            'name': 'Minik',
+            'ageLimit': 7,
+            'currentPin': '4321',
+            'clearPin': True,
+        })
+        self.assertEqual(code_ok, 200)
+        self.assertEqual(upd['profile']['name'], 'Minik')
+        self.assertEqual(upd['profile']['ageLimit'], 7)
+        self.assertTrue(upd['profile']['isKids'])
+        self.assertFalse(upd['profile']['hasPin'])
+
+        # Switch into 7+ profile and verify tiered content_allowed_for_age rules
+        self.assertEqual(self.req('POST', '/api/profiles/switch', {'id': pid})[0], 200)
+        self.assertEqual(self.req('POST', '/api/settings', {'type': 'local', 'name': 'Diskim', 'localDir': str(self.media)})[0], 200)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            cat = self.req('GET', '/api/catalog?kind=vod')[2]
+            if any(i['name'] == 'Charlie' for i in cat.get('items', [])):
+                break
+            time.sleep(0.05)
+        names = {i['name'] for i in self.req('GET', '/api/catalog?kind=vod')[2].get('items', [])}
+        self.assertIn('Charlie', names)
+        self.assertNotIn('Gece Filmi', names)
+
+        # Clean up: switch back to default and delete test profile
+        self.assertEqual(self.req('POST', '/api/profiles/switch', {'id': 'default'})[0], 200)
+        self.assertEqual(self.req('DELETE', f'/api/profiles/{pid}')[0], 200)
 
 
 if __name__ == '__main__':

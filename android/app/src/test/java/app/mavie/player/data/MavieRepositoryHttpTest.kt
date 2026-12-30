@@ -165,8 +165,8 @@ class MavieRepositoryHttpTest {
         override fun deletePlaylist(account: String, playlistId: String) = Unit
         override fun profiles(): List<UserProfile> = listOf(UserProfile("default", "Ana Profil", "#7C3AED", active = true))
         override fun activeProfile(): UserProfile = UserProfile("default", "Ana Profil", "#7C3AED", active = true)
-        override fun createProfile(name: String, avatarColor: String, isKids: Boolean, pin: String): UserProfile =
-            UserProfile("p1", name, avatarColor, isKids, pin.isNotEmpty(), false)
+        override fun createProfile(name: String, avatarColor: String, isKids: Boolean, pin: String, ageLimit: Int): UserProfile =
+            UserProfile("p1", name, avatarColor, isKids, pin.isNotEmpty(), false, ageLimit)
         override fun deleteProfile(account: String?, profileId: String) = Unit
         override fun switchProfile(account: String?, targetId: String, pin: String): UserProfile = activeProfile()
         override fun saveSeriesDetail(account: String, updated: MediaItem, episodes: List<MediaItem>, infoJson: String) = Unit

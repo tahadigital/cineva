@@ -8,6 +8,7 @@ from pathlib import Path
 
 VIDEO_EXTS = frozenset({'.mp4', '.mkv', '.avi', '.mov', '.m4v', '.webm', '.ts'})
 SUBTITLE_EXTS = frozenset({'.srt', '.vtt', '.ass', '.ssa'})
+SUBTITLE_SUBDIRS = frozenset({'subs', 'subtitles', 'subtitle', 'altyazi', 'altyazı', 'altyazilar', 'altyazılar'})
 BLOCKED_ROOTS = frozenset({'/', '/bin', '/sbin', '/usr', '/etc', '/var', '/System', '/Library', 'C:\\', 'C:\\Windows'})
 
 _YEAR_RE = re.compile(r'\b((?:19|20)\d{2})\b')
@@ -49,6 +50,26 @@ def parse_media_filename(stem):
     return title[:300], year, season, episode
 
 
+_SUB_TR_RE = re.compile(r'(?:^|[\s._\-\[\]()])(t[uü]rk[cç]e|turkish|tr|tur)(?:$|[\s._\-\[\]()])', re.I)
+_SUB_EN_RE = re.compile(r'(?:^|[\s._\-\[\]()])(ingilizce|english|eng?)(?:$|[\s._\-\[\]()])', re.I)
+
+
+def _matches_video_stem(sub_stem: str, video_stem: str) -> bool:
+    s = sub_stem.lower()
+    v = video_stem.lower()
+    return s == v or s.startswith((v + '.', v + '_'))
+
+
+def _sidecar_lang_rank(path_str: str) -> int:
+    name = os.path.splitext(os.path.basename(path_str))[0]
+    folded = name.replace('İ', 'i').replace('I', 'ı').lower()
+    if _SUB_TR_RE.search(folded) or _SUB_TR_RE.search(name):
+        return 1
+    if _SUB_EN_RE.search(folded) or _SUB_EN_RE.search(name):
+        return 2
+    return 3
+
+
 def scan_local_folder(raw_dir, max_files=8000, max_depth=6):
     """Safely scan local folder respecting symlink containment inside root."""
     root = validate_local_dir(raw_dir)
@@ -65,12 +86,17 @@ def scan_local_folder(raw_dir, max_files=8000, max_depth=6):
         dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
 
         dir_files = set(filenames)
-        for fname in sorted(filenames):
-            if fname.startswith('.'):
-                continue
+        video_files = [
+            fname for fname in sorted(filenames)
+            if not fname.startswith('.') and os.path.splitext(fname)[1].lower() in VIDEO_EXTS
+        ]
+        sole_video = len(video_files) == 1
+        sub_folders = [
+            Path(dirpath) / d for d in dirnames
+            if d.lower() in SUBTITLE_SUBDIRS
+        ]
+        for fname in video_files:
             ext = os.path.splitext(fname)[1].lower()
-            if ext not in VIDEO_EXTS:
-                continue
             full = Path(dirpath) / fname
             try:
                 resolved = full.resolve()
@@ -81,13 +107,58 @@ def scan_local_folder(raw_dir, max_files=8000, max_depth=6):
                 continue
 
             stem = os.path.splitext(fname)[0]
-            subtitles = []
-            for sub_candidate in sorted(dir_files):
-                sub_stem, sub_ext = os.path.splitext(sub_candidate)
-                if sub_ext.lower() in SUBTITLE_EXTS and (sub_stem == stem or sub_stem.startswith((stem + '.', stem + '_'))):
-                    sub_path = (Path(dirpath) / sub_candidate).resolve()
+            same_dir_subs = []
+            folder_subs = []
+            seen_subs = set()
+
+            def _add_sub(candidate_path, bucket):
+                try:
+                    sub_path = candidate_path.resolve()
                     if sub_path.is_relative_to(root) and sub_path.is_file():
-                        subtitles.append(str(sub_path))
+                        s_str = str(sub_path)
+                        if s_str not in seen_subs:
+                            seen_subs.add(s_str)
+                            bucket.append(s_str)
+                except OSError:
+                    pass
+
+            for sub_candidate in sorted(dir_files):
+                if sub_candidate.startswith('.'):
+                    continue
+                sub_stem, sub_ext = os.path.splitext(sub_candidate)
+                if sub_ext.lower() in SUBTITLE_EXTS and _matches_video_stem(sub_stem, stem):
+                    _add_sub(Path(dirpath) / sub_candidate, same_dir_subs)
+
+            # Discover sidecars inside Subs/ or Subtitles/ subfolders (and Subs/<stem>/).
+            for sub_dir in sub_folders:
+                try:
+                    resolved_sub_dir = sub_dir.resolve()
+                    if not resolved_sub_dir.is_relative_to(root) or not resolved_sub_dir.is_dir():
+                        continue
+                    entries = sorted(resolved_sub_dir.iterdir(), key=lambda p: (p.is_dir(), p.name.lower()))
+                except OSError:
+                    continue
+                for entry in entries:
+                    if entry.name.startswith('.'):
+                        continue
+                    if entry.is_file() and entry.suffix.lower() in SUBTITLE_EXTS:
+                        if sole_video or _matches_video_stem(entry.stem, stem):
+                            _add_sub(entry, folder_subs)
+                    elif entry.is_dir() and entry.name.lower() == stem.lower():
+                        try:
+                            resolved_nested = entry.resolve()
+                            if not resolved_nested.is_relative_to(root) or not resolved_nested.is_dir():
+                                continue
+                            nested = sorted(resolved_nested.iterdir(), key=lambda p: p.name.lower())
+                        except OSError:
+                            continue
+                        for sub_entry in nested:
+                            if not sub_entry.name.startswith('.') and sub_entry.is_file() and sub_entry.suffix.lower() in SUBTITLE_EXTS:
+                                _add_sub(sub_entry, folder_subs)
+
+            # Keep same-dir matches first, then prioritize TR/EN subfolder sidecars so large packs never truncate them.
+            folder_subs.sort(key=lambda s: _sidecar_lang_rank(s))
+            subtitles = (same_dir_subs + folder_subs)[:32]
 
             title, year, season, episode = parse_media_filename(stem)
             folder_name = root.name if rel == '.' else Path(rel).parts[0]
@@ -105,7 +176,7 @@ def scan_local_folder(raw_dir, max_files=8000, max_depth=6):
                 'extension': ext.lstrip('.'),
                 'added': stat.st_mtime,
                 'localPath': str(resolved),
-                'subtitles': subtitles[:6],
+                'subtitles': subtitles,
             })
             if len(items) >= max_files:
                 return {'root': str(root), 'categories': categories, 'items': items}

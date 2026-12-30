@@ -139,7 +139,7 @@ def build_webos_ipk(out_dir: Path) -> Path:
     appinfo_bytes = _read_bytes(WEBOS_DIR / 'appinfo.json')
     appinfo = json.loads(appinfo_bytes.decode('utf-8'))
     app_id = str(appinfo.get('id') or WEBOS_APP_ID)
-    version = str(appinfo.get('version') or '2.2.0')
+    version = str(appinfo.get('version') or '2.3.0')
     install_prefix = f'./usr/palm/applications/{app_id}'
 
     icon80_bytes = _read_bytes(TV_ASSETS / 'icon-80.png')

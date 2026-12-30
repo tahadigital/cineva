@@ -101,6 +101,20 @@ fun MavieApplication(model: MainViewModel, restoredInstanceState: Boolean = fals
             model.splashCompleted = true
             launch = false
         })
+    } else if (account != null && (!model.profileGateResolved || model.showProfilePicker)) {
+        BackHandler(enabled = model.showProfilePicker) {
+            model.showProfilePicker = false
+        }
+        ProfileGateScreen(
+            profiles = model.profiles.ifEmpty { listOf(model.activeProfile) },
+            error = model.profileError,
+            canDismiss = model.showProfilePicker && model.profileGateResolved,
+            onSwitch = model::switchProfile,
+            onCreate = model::createProfile,
+            onUpdate = model::updateProfile,
+            onDelete = model::deleteProfile,
+            onDismiss = { model.showProfilePicker = false },
+        )
     } else if (playing != null) {
         PlayerScreen(
             title = playing.item.name, sourceUrl = playing.url, startPositionMs = playing.positionMs,
@@ -189,7 +203,6 @@ fun MavieApplication(model: MainViewModel, restoredInstanceState: Boolean = fals
         }
     }
     if (model.showCollectionPicker) MavieCollectionPicker(model.collections, model::chooseCollection, model::createCollection) { model.showCollectionPicker = false }
-    if (model.showProfilePicker) ProfilePickerDialog(model.profiles, model.profileError, model::switchProfile, model::createProfile, model::deleteProfile) { model.showProfilePicker = false }
     if (syncDialog) {
         DesktopSyncDialog(
             loading = model.syncLoading,

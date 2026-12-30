@@ -1,6 +1,6 @@
 'use strict';
-// Source tracks are selected on this device; HLS rendition/native tracks switch in
-// the browser. Both paths use the same controls and per-content preferences.
+// Source tracks are selected on this device; text & PGS overlay subtitles render
+// through MavieSubtitles without restarting FFmpeg, while audio/burn-in switches restart cleanly.
 window.MavieTracks = (() => {
   let current = null, busy = false;
   const el = id => document.getElementById(id);
@@ -21,7 +21,10 @@ window.MavieTracks = (() => {
     [/\b(k[uü]rt[cç]e|kurdish|\bkur\b)\b/i,'kur'],
   ];
   function inferLangCode(rawCode, title) {
-    const clean = String(rawCode || 'und').trim().toLowerCase();
+    if (window.MavieSubtitles?.normalizeLang) {
+      return window.MavieSubtitles.normalizeLang(rawCode, title);
+    }
+    const clean = String(rawCode || 'und').trim().toLowerCase().replace(/_/g, '-').split('-')[0];
     if (clean && !['und','unk','unknown','mul','zxx'].includes(clean)) return clean;
     const text = String(title || '');
     for (const [pattern, iso] of titleLangHints) {
@@ -36,15 +39,24 @@ window.MavieTracks = (() => {
     if(!language){try{language=new Intl.DisplayNames(['tr'],{type:'language'}).of(code);}catch{} }
     const parts=[language||code];
     if(title&&String(title).toLowerCase()!==String(parts[0]).toLowerCase())parts.push(title);
+    if(track.source==='external')parts.push('Harici');
+    else if(track.source==='sidecar')parts.push('Yan dosya');
     if(track.channels)parts.push(track.channels);
-    if(track.codec)parts.push(String(track.codec).toUpperCase());
+    if(track.codec){
+      const rawCodec=String(track.codec).trim().toLowerCase();
+      parts.push(rawCodec==='hdmv_pgs_subtitle'||rawCodec==='pgssub'?'PGS':rawCodec.toUpperCase());
+    }
     if(track.forced)parts.push('Zorunlu');
     if(track.hearingImpaired)parts.push('İşitme engelliler için');
     if(track.default)parts.push('Varsayılan');
-    if(track.bitmap)parts.push('Görüntü altyazısı');
+    if(track.supported===false||track.kind==='unsupported')parts.push('Desteklenmiyor');
+    else if(track.bitmap||track.kind==='bitmap')parts.push(track.overlaySupported&&!track.burnInRequired?'Görüntü altyazısı (Anında)':'Görüntü altyazısı');
     return `${index+1}. ${parts.join(' · ')}`;
   }
   function clientTracks(player,kind) {
+    if(kind==='subtitle'&&window.MavieSubtitles){
+      return window.MavieSubtitles.allSubtitleTracks(player);
+    }
     const video=document.querySelector('#video');
     const hls=state.hls;
     if(player.mode==='direct') {
@@ -57,6 +69,13 @@ window.MavieTracks = (() => {
   }
   function selected(player,kind,list) {
     const pref=player.selection||{};
+    if(kind==='subtitle'&&window.MavieSubtitles){
+      const subId=pref.subtitle||pref.clientSubtitle||'off';
+      if(list.some(track=>track.id===subId))return subId;
+      const clientId=pref.clientSubtitle;
+      if(clientId&&list.some(track=>track.id===clientId))return clientId;
+      return 'off';
+    }
     const native=list[0]?.id?.startsWith('hls:')||list[0]?.id?.startsWith('native:');
     const saved=native?pref[kind==='audio'?'clientAudio':'clientSubtitle']:pref[kind==='audio'?'audio':'subtitle'];
     const fallback=kind==='audio'?'auto':'off';
@@ -66,16 +85,42 @@ window.MavieTracks = (() => {
     if(!player||state.player!==player||!el('audioTrackSelect'))return;
     for(const kind of ['audio','subtitle']){
       const select=el(kind==='audio'?'audioTrackSelect':'subtitleTrackSelect');
+      if(!select)continue;
       const list=clientTracks(player,kind);
       const initial=kind==='audio'?'auto':'off';
       const title=kind==='audio'?'Varsayılan ses':'Kapalı';
-      select.innerHTML=`<option value="${initial}">${title}</option>`+list.map((track,i)=>`<option value="${esc(track.id)}">${esc(label(track,i,kind))}</option>`).join('');
+      select.innerHTML=`<option value="${initial}">${title}</option>`+list.map((track,i)=>{
+        const disabledAttr=(kind==='subtitle'&&(track.supported===false||track.kind==='unsupported'))?' disabled':'';
+        return `<option value="${esc(track.id)}"${disabledAttr}>${esc(label(track,i,kind))}</option>`;
+      }).join('');
       select.value=selected(player,kind,list);
-      select.disabled=busy||!player.sessionId||!list.length;
+      if(kind==='subtitle'){
+        select.disabled=busy||(!list.length&&!player.sessionId&&!player.localFile)||!list.length;
+      }else{
+        select.disabled=busy||!player.sessionId||!list.length;
+      }
+    }
+    const secSelect=el('secondarySubtitleSelect');
+    if(secSelect){
+      const subList=clientTracks(player,'subtitle');
+      secSelect.innerHTML='<option value="off">Kapalı</option>'+subList.map((track,i)=>{
+        const burnIn=Boolean(window.MavieSubtitles?.requiresBurnInRestart?.(track));
+        const disabledAttr=(track.supported===false||track.kind==='unsupported'||burnIn)?' disabled':'';
+        return `<option value="${esc(track.id)}"${disabledAttr}>${esc(label(track,i,'subtitle'))}</option>`;
+      }).join('');
+      const secVal=window.MavieSubtitles?.getSecondaryTrackId?.(player.id)||player.selection?.secondarySubtitle||'off';
+      secSelect.value=subList.some(t=>t.id===secVal)?secVal:'off';
+      secSelect.disabled=busy||!window.MavieSubtitles||!subList.length;
     }
     const a=clientTracks(player,'audio').length,s=clientTracks(player,'subtitle').length;
     const status=el('trackStatus');
-    if(status)status.textContent=busy?'Seçtiğin parçalar hazırlanıyor…':!player.sessionId?'Ses ve altyazı seçenekleri okunuyor…':!player.tracks?.scanned&&!a&&!s?'Kaynak parça listesi okunamadı. Yeniden taramayı deneyebilirsin.':`${a} ses · ${s} altyazı seçeneği${s?'':' · Bu kaynakta ek altyazı yok.'}`;
+    if(status){
+      if(busy)status.textContent='Seçtiğin parçalar hazırlanıyor…';
+      else if(player.localFile)status.textContent=s?`Yerel dosya · ${s} altyazı yüklü`:'Yerel dosya oynatılıyor · Harici .srt/.vtt/.ass altyazı yükleyebilirsin.';
+      else if(!player.sessionId)status.textContent='Ses ve altyazı seçenekleri okunuyor…';
+      else if(!player.tracks?.scanned&&!a&&!s)status.textContent='Kaynak parça listesi okunamadı. Yeniden taramayı deneyebilirsin.';
+      else status.textContent=`${a} ses · ${s} altyazı seçeneği${s?'':' · Bu kaynakta gömülü altyazı yok; harici dosya yükleyebilirsin.'}`;
+    }
     const refresh=el('refreshTracks');if(refresh)refresh.disabled=busy||!player.sessionId||!state.status?.ffmpeg;
   }
   function applyNative(player) {
@@ -83,12 +128,18 @@ window.MavieTracks = (() => {
     const video=document.querySelector('#video'),hls=state.hls;
     for(const kind of ['audio','subtitle']){
       const list=clientTracks(player,kind),value=selected(player,kind,list);
+      if(kind==='subtitle'&&window.MavieSubtitles){
+        if(player.mode==='direct'&&hls&&value.startsWith('hls:')){
+          hls.subtitleTrack=Number(value.split(':')[1]);
+          hls.subtitleDisplay=false;
+        }
+        window.MavieSubtitles.sync();
+        continue;
+      }
       if(player.mode!=='direct'){
         if(kind==='subtitle'&&player.selection?.subtitle!=='off'&&hls?.subtitleTracks?.length){hls.subtitleTrack=0;hls.subtitleDisplay=true;}
         if(kind==='subtitle'&&!hls){
-          // Safari/WebKit uses native HLS rather than hls.js. The generated
-          // rendition contains only the selected source subtitle, and its
-          // native TextTrack can be disabled when the media is reloaded.
+          // Legacy fallback when MavieSubtitles is not loaded (e.g. isolated unit harness).
           let shown=false;
           for(const track of Array.from(video.textTracks||[])){
             if(!['subtitles','captions'].includes(track.kind))continue;
@@ -113,7 +164,24 @@ window.MavieTracks = (() => {
     render(player);
   }
   function options(player) {
-    const result={audioTrack:player.selection?.audio||'auto',subtitleTrack:player.selection?.subtitle||'off'};
+    // Preserve in-flight track options while /api/play has not yet returned so rapid
+    // seeks/mode switches can never wipe an active subtitle back to 'off'.
+    if(player&&!player.tracksReady&&player.trackOptions){
+      const preserved={...player.trackOptions};
+      if(!preserved.audioTrack)preserved.audioTrack=player.selection?.audio||'auto';
+      if(preserved.subtitleTrack===undefined){
+        const curSub=player.selection?.subtitle;
+        if(curSub==='off'||/^stream:[0-9]+$/.test(String(curSub||'')))preserved.subtitleTrack=curSub;
+      }
+      return preserved;
+    }
+    const result={audioTrack:player.selection?.audio||'auto'};
+    const rawSub=player.selection?.subtitle||'off';
+    // Only send backend-valid stream/off values in /api/play; sidecar/external/local-sub
+    // tracks are managed by MavieSubtitles and persisted via /api/track-preferences.
+    if(rawSub==='off'||/^stream:[0-9]+$/.test(rawSub)){
+      result.subtitleTrack=rawSub;
+    }
     for(const kind of ['audio','subtitle']){
       const list=clientTracks(player,kind),value=selected(player,kind,list);
       if(value.startsWith('hls:')||value.startsWith('native:')){
@@ -128,7 +196,8 @@ window.MavieTracks = (() => {
   async function restart(player,changes={}) {
     if(state.player!==player||busy)return;
     const video=document.querySelector('#video');
-    const position=player.item.kind==='live'?0:player.ready?(Number(video.currentTime)||0)+player.offset:player.start;
+    const baseOffset=Number.isFinite(player.actualOffset)?player.actualOffset:player.offset;
+    const position=player.item.kind==='live'?0:player.ready?(Number(video.currentTime)||0)+baseOffset:player.start;
     const paused=video.paused===true;
     busy=true;render(player);
     try{await playItem(player.id,player.mode,position,false,{...options(player),...changes,paused});}
@@ -136,6 +205,38 @@ window.MavieTracks = (() => {
   }
   async function change(kind,value) {
     const player=current;if(!player||state.player!==player||busy)return;
+    if(kind==='secondarySubtitle'&&window.MavieSubtitles){
+      window.MavieSubtitles.setSecondaryTrack(player,value,{userAction:true,persist:true});
+      render(player);
+      return;
+    }
+    if(kind==='subtitle'&&window.MavieSubtitles){
+      const prevId=player.selection?.subtitle||'off';
+      const prevMeta=window.MavieSubtitles.findTrackMeta(player,prevId);
+      const nextMeta=window.MavieSubtitles.findTrackMeta(player,value);
+      if(nextMeta&&(nextMeta.supported===false||nextMeta.kind==='unsupported')){
+        notify('Bu altyazı biçimi desteklenmiyor.',true);
+        render(player);
+        return;
+      }
+      const needsBurnInRestart=Boolean(
+        window.MavieSubtitles.requiresBurnInRestart?.(prevMeta)||
+        window.MavieSubtitles.requiresBurnInRestart?.(nextMeta)
+      );
+      const canDecouple=!needsBurnInRestart&&window.MavieSubtitles.isDecoupledTrack(player,value);
+      if(canDecouple){
+        window.MavieSubtitles.selectTrack(player,value,{userAction:true,persist:true});
+        render(player);
+        return;
+      }
+      if(nextMeta?.bitmap){
+        notify('Görüntü altyazısı seçildi; video akışı altyazı işlenerek yeniden başlatılıyor.');
+      }
+      // Remember intent before restarting FFmpeg for burn-in bitmap or legacy backend
+      window.MavieSubtitles.selectTrack(player,value,{userAction:true,persist:false});
+      await restart(player,{subtitleTrack:value});
+      return;
+    }
     const list=clientTracks(player,kind),client=list[0]?.id?.startsWith('hls:')||list[0]?.id?.startsWith('native:');
     if(client){
       const key=kind==='audio'?'clientAudio':'clientSubtitle';
@@ -148,6 +249,7 @@ window.MavieTracks = (() => {
     const video=document.querySelector('#video');
     if(!video?.querySelectorAll)return;
     video.querySelectorAll('track[data-sidecar="1"]').forEach(el=>el.remove());
+    if(window.MavieSubtitles)return; // Rendered cleanly via MavieSubtitles DOM overlay
     for(const sub of externalList||[]){
       if(!sub?.url||!document.createElement)continue;
       const tr=document.createElement('track');
@@ -159,16 +261,41 @@ window.MavieTracks = (() => {
       video.appendChild(tr);
     }
   }
-  function reset(player){current=player;player.tracks={audio:[],subtitles:[],scanned:false};player.selection={audio:'auto',subtitle:'off'};syncExternalSubtitles([]);render(player);}
-  function ready(player,result){if(state.player!==player)return;current=player;player.tracks=result.tracks||{audio:[],subtitles:[],scanned:false};player.selection=result.selection||{audio:'auto',subtitle:'off'};syncExternalSubtitles(result.externalSubtitles||[]);render(player);}
+  function reset(player){
+    current=player;
+    player.tracksReady=false;
+    player.tracks={audio:[],subtitles:[],scanned:false};
+    player.externalSubtitles=[];
+    const preservedAudio=player.trackOptions?.audioTrack||'auto';
+    const preservedSub=player.trackOptions?.subtitleTrack||window.MavieSubtitles?.getActiveTrackId(player.id)||'off';
+    const preservedSecondary=window.MavieSubtitles?.getSecondaryTrackId?.(player.id)||'off';
+    player.selection={audio:preservedAudio,subtitle:preservedSub,secondarySubtitle:preservedSecondary};
+    syncExternalSubtitles([]);
+    window.MavieSubtitles?.onPlaybackStarting(player);
+    render(player);
+  }
+  function ready(player,result){
+    if(state.player!==player)return;
+    current=player;
+    player.tracksReady=true;
+    player.tracks=result.tracks||{audio:[],subtitles:[],scanned:false};
+    player.selection=result.selection||{audio:'auto',subtitle:'off'};
+    player.externalSubtitles=result.externalSubtitles||[];
+    player.subtitleCapabilities=result.subtitleCapabilities||null;
+    syncExternalSubtitles(player.externalSubtitles);
+    window.MavieSubtitles?.onPlaybackReady(player,result);
+    render(player);
+  }
   function bindHls(player,hls){
     for(const key of ['AUDIO_TRACKS_UPDATED','SUBTITLE_TRACKS_UPDATED','MANIFEST_PARSED']){
       const name=Hls.Events[key];if(name)hls.on(name,()=>{if(state.player===player)applyNative(player);});
     }
+    window.MavieSubtitles?.bindHls(player,hls);
   }
   function bind(){
     el('audioTrackSelect')?.addEventListener('change',event=>change('audio',event.target.value).catch(error=>notify(error.message,true)));
     el('subtitleTrackSelect')?.addEventListener('change',event=>change('subtitle',event.target.value).catch(error=>notify(error.message,true)));
+    el('secondarySubtitleSelect')?.addEventListener('change',event=>change('secondarySubtitle',event.target.value).catch(error=>notify(error.message,true)));
     el('refreshTracks')?.addEventListener('click',()=>current&&restart(current,{refreshTracks:true}).catch(error=>notify(error.message,true)));
     const video=document.querySelector('#video');
     for(const name of ['loadedmetadata','playing'])video?.addEventListener(name,()=>current&&applyNative(current));

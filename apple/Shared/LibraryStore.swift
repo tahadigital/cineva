@@ -93,6 +93,8 @@ public final class LibraryStore: ObservableObject {
     private var failedPinAttempts: [String: (count: Int, lockedUntil: Date?)] = [:]
     private var discoveryRefreshAttempt: TimeInterval = 0
     private var discoveryRefreshing = false
+    private var cachedDiscoverySignature: String = ""
+    private var cachedDiscoveryResult: DiscoveryResult = DiscoveryResult()
 
     private var localMediaDirectory: URL {
         baseDirectory.appendingPathComponent("LocalMedia", isDirectory: true)
@@ -122,25 +124,68 @@ public final class LibraryStore: ObservableObject {
         )
 
         loadState()
-        if let data = try? Data(contentsOf: discoveryCacheURL),
-           let cached = try? JSONDecoder().decode(DiscoveryFeedPayload.self, from: data) {
-            discoveryFeed = cached
-        }
         if profiles.isEmpty {
             profiles = [UserProfile(id: "default", name: "Ana Profil", avatarColor: "#7C3AED", active: true)]
         }
         if items.isEmpty && sourceMode == .demo {
             loadDemoCatalog(persist: false, clearError: false)
         }
+        let feedURL = self.discoveryCacheURL
+        Task.detached(priority: .utility) { [weak self] in
+            guard let data = try? Data(contentsOf: feedURL),
+                  let cached = try? JSONDecoder().decode(DiscoveryFeedPayload.self, from: data) else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.discoveryFeed.updatedAt == 0 else { return }
+                self.discoveryFeed = cached
+            }
+        }
+    }
+
+    public var activeProfile: UserProfile {
+        profiles.first(where: \.active) ?? profiles.first ?? UserProfile(id: "default", name: "Ana Profil", avatarColor: "#7C3AED", active: true)
+    }
+
+    public func isContentAllowed(_ item: MediaItem, for profile: UserProfile? = nil) -> Bool {
+        let prof = profile ?? activeProfile
+        let limit = prof.isKids && prof.ageLimit > 7 ? 7 : prof.ageLimit
+        guard limit < 18 else { return true }
+        let combined = "\(item.name) \(item.categoryName) \(item.genres)".lowercased()
+        let explicitTokens = ["+18", "18+", "adult", "yetişkin", "yetiskin", "erotic", "erotik", "xxx", "porn", "nsfw"]
+        if explicitTokens.contains(where: { combined.contains($0) }) { return false }
+        if limit <= 13 {
+            let matureTokens = ["+16", "16+", "korku", "horror", "slasher", "gore", "vahşet", "vahset"]
+            if matureTokens.contains(where: { combined.contains($0) }) { return false }
+        }
+        if limit <= 7 {
+            let teenTokens = ["+13", "13+", "gerilim", "thriller", "suç", "crime", "savaş", "violence", "şiddet"]
+            if teenTokens.contains(where: { combined.contains($0) }) { return false }
+        }
+        return true
+    }
+
+    public var visibleItems: [MediaItem] {
+        let prof = activeProfile
+        guard prof.isKids || prof.ageLimit < 18 else { return items }
+        return items.filter { isContentAllowed($0, for: prof) }
     }
 
     public var discoveryResult: DiscoveryResult {
-        DiscoveryEngine.build(
-            catalog: items,
+        let profile = activeProfile
+        let dayKey = Int(Date().timeIntervalSince1970 / 86400)
+        let sig = "\(items.count)|\(items.first?.id ?? "")|\(items.last?.id ?? "")|\(progressByItem.count)|\(favoriteIds.count)|\(profile.id)|\(profile.isKids)|\(profile.ageLimit)|\(discoveryFeed.updatedAt)|\(discoveryFeed.metas.count)|\(dayKey)"
+        if sig == cachedDiscoverySignature {
+            return cachedDiscoveryResult
+        }
+        let filteredCatalog = (profile.isKids || profile.ageLimit < 18) ? items.filter { isContentAllowed($0, for: profile) } : items
+        let built = DiscoveryEngine.build(
+            catalog: filteredCatalog,
             progressByItem: progressByItem,
             favoriteIds: favoriteIds,
             feed: discoveryFeed
         )
+        cachedDiscoverySignature = sig
+        cachedDiscoveryResult = built
+        return built
     }
 
     public func refreshDiscoveryIfNeeded(force: Bool = false, session: URLSession = MavieHTTPClient.sharedSession) async {
@@ -745,7 +790,7 @@ public final class LibraryStore: ObservableObject {
     // MARK: - Profiles (Unlimited & Free)
 
     @discardableResult
-    public func addProfile(name: String, avatarColor: String = "#7C3AED", isKids: Bool = false, pin: String = "") throws -> UserProfile {
+    public func addProfile(name: String, avatarColor: String = "#7C3AED", isKids: Bool = false, ageLimit: Int? = nil, pin: String = "") throws -> UserProfile {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
             throw MavieError.validation("Profil adı boş olamaz.")
@@ -756,6 +801,7 @@ public final class LibraryStore: ObservableObject {
             name: clean,
             avatarColor: avatarColor,
             isKids: isKids,
+            ageLimit: ageLimit,
             hasPin: !hashedPin.isEmpty,
             pinHash: hashedPin,
             active: false
@@ -763,6 +809,57 @@ public final class LibraryStore: ObservableObject {
         profiles.append(profile)
         saveState()
         return profile
+    }
+
+    @discardableResult
+    public func updateProfile(
+        id: String,
+        name: String? = nil,
+        avatarColor: String? = nil,
+        isKids: Bool? = nil,
+        ageLimit: Int? = nil,
+        currentPin: String = "",
+        newPin: String = "",
+        clearPin: Bool = false
+    ) throws -> UserProfile {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else {
+            throw MavieError.validation("Profil bulunamadı.")
+        }
+        let old = profiles[idx]
+        if old.hasPin {
+            let check = Self.verifyPin(currentPin, storedHash: old.pinHash)
+            guard check.matched else {
+                throw MavieError.validation("Mevcut profil PIN kodu hatalı.")
+            }
+        }
+        let nextName = (name ?? old.name).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !nextName.isEmpty else {
+            throw MavieError.validation("Profil adı boş olamaz.")
+        }
+        let nextAge: Int
+        if let ageLimit {
+            nextAge = ageLimit <= 7 ? 7 : (ageLimit <= 13 ? 13 : (ageLimit <= 16 ? 16 : 18))
+        } else if let isKids {
+            nextAge = isKids ? 7 : 18
+        } else {
+            nextAge = old.ageLimit
+        }
+        let nextKids = (isKids == true) || nextAge <= 7
+        var nextHash = old.pinHash
+        if clearPin {
+            nextHash = ""
+        } else if !newPin.isEmpty {
+            nextHash = Self.makeSaltedPBKDF2PinHash(newPin)
+        }
+        profiles[idx].name = nextName
+        if let avatarColor, !avatarColor.isEmpty { profiles[idx].avatarColor = avatarColor }
+        profiles[idx].ageLimit = nextAge
+        profiles[idx].isKids = nextKids
+        profiles[idx].pinHash = nextHash
+        profiles[idx].hasPin = !nextHash.isEmpty
+        cachedDiscoverySignature = ""
+        saveState()
+        return profiles[idx]
     }
 
     public func switchProfile(id: String, pinAttempt: String = "") throws {

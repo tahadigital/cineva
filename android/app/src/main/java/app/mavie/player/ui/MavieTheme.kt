@@ -1,7 +1,28 @@
 package app.mavie.player.ui
 
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.view.Surface
+import android.view.TextureView
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.viewinterop.AndroidView
+import app.mavie.player.R
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -583,12 +604,33 @@ private fun DrawScope.drawMavieMonogram(alpha: Float = 1f, strokeScale: Float = 
 @Composable
 fun MavieLaunchScreen(onFinished: () -> Unit, reducedMotion: Boolean = rememberReducedMotion()) {
     val latestFinished = rememberUpdatedState(onFinished)
+    val context = LocalContext.current
+    val focusRequester = remember { FocusRequester() }
+    var finished by remember { mutableStateOf(false) }
+    var videoReady by remember { mutableStateOf(false) }
+    var videoFailed by remember { mutableStateOf(reducedMotion) }
     val progress = remember { Animatable(0f) }
 
-    LaunchedEffect(reducedMotion) {
-        if (reducedMotion) delay(120)
-        else progress.animateTo(1f, tween(720, easing = FastOutSlowInEasing))
-        latestFinished.value()
+    fun completeOnce() {
+        if (!finished) {
+            finished = true
+            latestFinished.value()
+        }
+    }
+
+    LaunchedEffect(reducedMotion, videoFailed) {
+        if (reducedMotion) {
+            delay(140)
+            completeOnce()
+        } else if (videoFailed) {
+            progress.animateTo(1f, tween(720, easing = FastOutSlowInEasing))
+            completeOnce()
+        } else {
+            runCatching { focusRequester.requestFocus() }
+            // Hard safety ceiling so launch can never stall on any TV or mobile decoder.
+            delay(4200)
+            completeOnce()
+        }
     }
 
     val glowAlpha = if (reducedMotion) 0.25f else {
@@ -602,20 +644,110 @@ fun MavieLaunchScreen(onFinished: () -> Unit, reducedMotion: Boolean = rememberR
     }
 
     Box(
-        Modifier.fillMaxSize().background(
-            Brush.radialGradient(
-                listOf(
-                    MaviePurple.copy(alpha = glowAlpha),
-                    MavieLaunchIndigo,
-                    Color(0xFF0A0D18),
-                ),
-            ),
-        ),
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xFF060811))
+            .focusRequester(focusRequester)
+            .focusable()
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyUp && ev.key in setOf(Key.Enter, Key.DirectionCenter, Key.NumPadEnter, Key.Spacebar, Key.Escape, Key.Back)) {
+                    completeOnce()
+                    true
+                } else {
+                    false
+                }
+            }
+            .clickable { completeOnce() },
         contentAlignment = Alignment.Center,
     ) {
+        if (!reducedMotion && !videoFailed) {
+            var activePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+            DisposableEffect(Unit) {
+                onDispose {
+                    runCatching { activePlayer?.stop() }
+                    runCatching { activePlayer?.release() }
+                    activePlayer = null
+                }
+            }
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        isOpaque = false
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            private var surface: Surface? = null
+
+                            private fun applyAspectFit(vw: Int, vh: Int, viewW: Int, viewH: Int) {
+                                if (vw <= 0 || vh <= 0 || viewW <= 0 || viewH <= 0) return
+                                val videoRatio = vw.toFloat() / vh.toFloat()
+                                val viewRatio = viewW.toFloat() / viewH.toFloat()
+                                var sx = 1f
+                                var sy = 1f
+                                if (videoRatio > viewRatio) {
+                                    sy = viewRatio / videoRatio
+                                } else {
+                                    sx = videoRatio / viewRatio
+                                }
+                                val m = Matrix()
+                                m.setScale(sx, sy, viewW / 2f, viewH / 2f)
+                                setTransform(m)
+                            }
+
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                runCatching {
+                                    val mp = MediaPlayer()
+                                    activePlayer = mp
+                                    mp.setAudioAttributes(
+                                        AudioAttributes.Builder()
+                                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                            .build(),
+                                    )
+                                    val uri = Uri.parse("android.resource://${context.packageName}/${R.raw.mavie_intro}")
+                                    mp.setDataSource(ctx, uri)
+                                    val s = Surface(st)
+                                    surface = s
+                                    mp.setSurface(s)
+                                    mp.setVolume(0.7f, 0.7f)
+                                    mp.setOnVideoSizeChangedListener { _, vw, vh -> applyAspectFit(vw, vh, width, height) }
+                                    mp.setOnPreparedListener { player ->
+                                        applyAspectFit(player.videoWidth, player.videoHeight, width, height)
+                                        videoReady = true
+                                        player.start()
+                                    }
+                                    mp.setOnCompletionListener { completeOnce() }
+                                    mp.setOnErrorListener { _, _, _ ->
+                                        videoFailed = true
+                                        true
+                                    }
+                                    mp.prepareAsync()
+                                }.onFailure {
+                                    videoFailed = true
+                                }
+                            }
+
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                activePlayer?.let { mp -> applyAspectFit(mp.videoWidth, mp.videoHeight, w, h) }
+                            }
+
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                runCatching { activePlayer?.stop() }
+                                runCatching { activePlayer?.release() }
+                                activePlayer = null
+                                runCatching { surface?.release() }
+                                surface = null
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                        }
+                    }
+                },
+            )
+        }
         if (reducedMotion) {
             MavieWordmark(large = true)
-        } else {
+        } else if (!videoReady || videoFailed) {
             val scaleFactor = 0.8f + progress.value * 0.22f
             val alpha = (1f - ((progress.value - 0.82f) / 0.18f).coerceIn(0f, 1f))
             Canvas(Modifier.fillMaxSize()) {
@@ -646,6 +778,17 @@ fun MavieLaunchScreen(onFinished: () -> Unit, reducedMotion: Boolean = rememberR
                     }
                 }
             }
+        }
+        if (!reducedMotion && videoReady && !videoFailed) {
+            Text(
+                text = "Atla ›",
+                color = Color.White.copy(alpha = 0.62f),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+            )
         }
     }
 }

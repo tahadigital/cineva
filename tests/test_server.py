@@ -493,6 +493,66 @@ class ServerHTTPTests(unittest.TestCase):
         h3 = self.api('GET', '/api/home')
         self.assertIn('discovery', h3)
 
+    def test_preview_bitmap_and_detail_media_summary_http_contracts(self):
+        # Auth is required for /api/preview and /api/subtitles/.../bitmap/...
+        self.api('GET', f'/api/preview/{FIRST}?t=10', auth=False, expected=401)
+        self.api('GET', f'/api/subtitles/{FIRST}/bitmap/stream:3/1.png', auth=False, expected=401)
+
+        # Single-connection safe mode returns 204 No Content with X-Preview-Reason
+        st, hdrs, body = self.request('GET', f'/api/preview/{FIRST}?t=10')
+        self.assertEqual(st, 204)
+        self.assertEqual(body, b'')
+        self.assertEqual(hdrs.get('x-preview-reason'), 'single_connection')
+
+        # Missing item -> 404; invalid timestamp -> 400
+        self.api('GET', '/api/preview/vod:999999?t=10', expected=404)
+        self.api('GET', f'/api/preview/{FIRST}?t=-2', expected=400)
+        self.api('GET', f'/api/preview/{FIRST}?t=inf', expected=400)
+
+        # Missing bitmap cue -> 404 JSON not_found; bad cue_id -> 400
+        miss = self.api('GET', f'/api/subtitles/{FIRST}/bitmap/stream:3/999.png', expected=404)
+        self.assertEqual(miss.get('error_code'), 'not_found')
+        self.api('GET', f'/api/subtitles/{FIRST}/bitmap/stream:3/bad$id.png', expected=400)
+
+        # /api/items/{id} includes mediaSummary enriched from cached media_tracks
+        cached_meta = {
+            'scanned': True,
+            'videoCodec': 'hevc',
+            'width': 3840,
+            'height': 2160,
+            'hdr': True,
+            'hdrFormat': 'dovi',
+            'doviProfile': 7,
+            'audio': [{'id': 'stream:1', 'index': 1, 'language': 'tur', 'codec': 'eac3', 'channels': '5.1', 'default': True}],
+            'subtitles': [{'id': 'stream:2', 'index': 2, 'language': 'tur', 'codec': 'hdmv_pgs_subtitle'}],
+            'chapters': [{'index': 0, 'start': 0.0, 'end': 300.0, 'title': 'Giriş'}],
+        }
+        with _connect(self.data / 'state.sqlite3') as database:
+            database.execute('INSERT OR REPLACE INTO media_tracks VALUES(?,?,?)', (FIRST, json.dumps(cached_meta), time.time()))
+        def clean_tracks():
+            with _connect(self.data / 'state.sqlite3') as database:
+                database.execute('DELETE FROM media_tracks WHERE item_id=?', (FIRST,))
+        self.addCleanup(clean_tracks)
+
+        det = self.api('GET', f'/api/items/{FIRST}')
+        ms = det.get('mediaSummary')
+        self.assertIsInstance(ms, dict)
+        self.assertEqual((ms['width'], ms['height']), (3840, 2160))
+        self.assertTrue(ms['hdr'])
+        self.assertEqual(ms['hdrFormat'], 'dovi')
+        self.assertEqual(ms['doviProfile'], 7)
+        self.assertEqual(ms['videoCodec'], 'hevc')
+        self.assertEqual(ms['audioCount'], 1)
+        self.assertEqual(ms['subtitlesCount'], 1)
+        self.assertEqual(ms['subtitlesLanguages'], ['tur'])
+        self.assertTrue(ms['hasTurkishSub'])
+        self.assertEqual(ms['chaptersCount'], 1)
+
+        # /api/tracks/{id} also exposes chapters
+        tr = self.api('GET', f'/api/tracks/{FIRST}')
+        self.assertEqual(len(tr.get('chapters', [])), 1)
+        self.assertEqual(tr['chapters'][0]['title'], 'Giriş')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

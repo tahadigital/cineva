@@ -30,6 +30,10 @@
     favoritesMap: {},
     progressMap: {},
     profileName: 'Ana Profil',
+    profileAgeLimit: 18,
+    profiles: [{ id: 'default', name: 'Ana Profil', avatarColor: '#7C3AED', isKids: false, ageLimit: 18, hasPin: false, active: true }],
+    profileGateShown: false,
+    pendingProfileId: '',
     activeCategory: '',
     searchQuery: '',
     sportsGuide: null,
@@ -944,6 +948,123 @@
     }
   }
 
+  function loadCompanionProfiles() {
+    if (state.mode !== 'companion' || !state.serverUrl) {
+      return Promise.resolve(state.profiles);
+    }
+    return httpJson(state.serverUrl + '/api/profiles').then(function (data) {
+      if (data && Array.isArray(data.profiles) && data.profiles.length > 0) {
+        state.profiles = data.profiles;
+        for (var i = 0; i < data.profiles.length; i++) {
+          if (data.profiles[i].active) {
+            state.profileName = data.profiles[i].name || 'Ana Profil';
+            state.profileAgeLimit = Number(data.profiles[i].ageLimit || (data.profiles[i].isKids ? 7 : 18));
+          }
+        }
+      }
+      return state.profiles;
+    }).catch(function () {
+      return state.profiles;
+    });
+  }
+
+  function renderProfileGateCards() {
+    var container = byId('tvProfileCards');
+    if (!container) return;
+    var html = '';
+    for (var i = 0; i < state.profiles.length; i++) {
+      var p = state.profiles[i];
+      var age = Number(p.ageLimit || (p.isKids ? 7 : 18));
+      var ageLabel = age <= 7 ? '7+ Çocuk' : (age + '+');
+      var lockLabel = p.hasPin ? ' · PIN' : '';
+      html += '<button type="button" class="tv-profile-card" data-tv-focusable="true" data-tv-pick-profile="' + esc(p.id) + '" data-has-pin="' + (p.hasPin ? '1' : '0') + '" data-profile-name="' + esc(p.name) + '">';
+      html += '<div class="tv-profile-avatar" style="background:' + esc(p.avatarColor || '#7C3AED') + '">' + esc((p.name || 'P').charAt(0).toUpperCase()) + '</div>';
+      html += '<div class="tv-profile-name">' + esc(p.name) + '</div>';
+      html += '<div class="tv-profile-meta">' + esc(ageLabel + lockLabel) + '</div>';
+      html += '</button>';
+    }
+    container.innerHTML = html;
+  }
+
+  function closeProfileGate() {
+    var gate = byId('tvProfileGate');
+    if (gate) gate.hidden = true;
+    var pinBox = byId('tvProfilePinBox');
+    if (pinBox) pinBox.hidden = true;
+    state.pendingProfileId = '';
+    state.profileGateShown = true;
+    if (root.MavieSpatial) root.MavieSpatial.focusFirstIn('content');
+  }
+
+  function applyTvProfileSwitch(profileId, pin) {
+    if (state.mode === 'companion' && state.serverUrl) {
+      return httpJson(state.serverUrl + '/api/profiles/switch', {
+        method: 'POST',
+        body: { id: profileId, pin: pin || '' }
+      }).then(function (res) {
+        if (res && res.profile) {
+          state.profileName = res.profile.name || 'Ana Profil';
+          state.profileAgeLimit = Number(res.profile.ageLimit || (res.profile.isKids ? 7 : 18));
+        }
+        closeProfileGate();
+        return connectCompanion(state.serverUrl, true).then(function () {
+          renderView('content');
+          showToast(state.profileName + ' profili aktif.');
+        });
+      });
+    }
+    for (var i = 0; i < state.profiles.length; i++) {
+      state.profiles[i].active = (state.profiles[i].id === profileId);
+      if (state.profiles[i].active) {
+        state.profileName = state.profiles[i].name;
+        state.profileAgeLimit = Number(state.profiles[i].ageLimit || 18);
+      }
+    }
+    savePersisted();
+    closeProfileGate();
+    renderView('content');
+    return Promise.resolve();
+  }
+
+  function handleProfileCardPick(profileId, hasPin, profileName) {
+    var pinBox = byId('tvProfilePinBox');
+    var errEl = byId('tvProfilePinError');
+    if (errEl) errEl.hidden = true;
+    if (hasPin) {
+      state.pendingProfileId = profileId;
+      var lbl = byId('tvProfilePinLabel');
+      if (lbl) lbl.textContent = profileName + ' · Profil PIN kodunu girin';
+      if (pinBox) pinBox.hidden = false;
+      var inp = byId('tvProfilePinInput');
+      if (inp) inp.value = '';
+      if (root.MavieSpatial) root.MavieSpatial.focusElement(inp || byId('tvProfilePinConfirmBtn'));
+      return;
+    }
+    applyTvProfileSwitch(profileId, '').catch(function (err) {
+      showToast((err && err.message) || 'Profil değiştirilemedi.', true);
+    });
+  }
+
+  function openProfileGate(isStartup) {
+    var gate = byId('tvProfileGate');
+    if (!gate) return;
+    loadCompanionProfiles().then(function () {
+      renderProfileGateCards();
+      var closeBtn = byId('tvProfileGateCloseBtn');
+      if (closeBtn) closeBtn.hidden = Boolean(isStartup && state.profiles.length > 1);
+      var pinBox = byId('tvProfilePinBox');
+      if (pinBox) pinBox.hidden = true;
+      gate.hidden = false;
+      if (root.MavieSpatial) {
+        root.MavieSpatial.pushBack(function () {
+          closeProfileGate();
+        });
+        var firstCard = gate.querySelector('.tv-profile-card');
+        if (firstCard) root.MavieSpatial.focusElement(firstCard);
+      }
+    });
+  }
+
   function openExitModal() {
     var modal = byId('tvExitModal');
     if (!modal || !modal.hidden) return;
@@ -961,6 +1082,14 @@
   function handleActionClick(target) {
     var node = target;
     while (node && node !== document.body && node.nodeType === 1) {
+      if (node.getAttribute && node.getAttribute('data-action') === 'open-tv-profiles') {
+        openProfileGate(false);
+        return;
+      }
+      if (node.getAttribute && node.getAttribute('data-tv-pick-profile')) {
+        handleProfileCardPick(node.getAttribute('data-tv-pick-profile'), node.getAttribute('data-has-pin') === '1', node.getAttribute('data-profile-name') || 'Profil');
+        return;
+      }
       if (node.classList && node.classList.contains('tv-nav-item')) {
         navigate(node.getAttribute('data-route'), 'content');
         return;
@@ -1137,6 +1266,34 @@
         });
       });
     }
+    var profClose = byId('tvProfileGateCloseBtn');
+    if (profClose) {
+      profClose.addEventListener('click', function () {
+        closeProfileGate();
+      });
+    }
+    var profPinCancel = byId('tvProfilePinCancelBtn');
+    if (profPinCancel) {
+      profPinCancel.addEventListener('click', function () {
+        var box = byId('tvProfilePinBox');
+        if (box) box.hidden = true;
+        state.pendingProfileId = '';
+      });
+    }
+    var profPinOk = byId('tvProfilePinConfirmBtn');
+    if (profPinOk) {
+      profPinOk.addEventListener('click', function () {
+        var inp = byId('tvProfilePinInput');
+        var errEl = byId('tvProfilePinError');
+        if (!state.pendingProfileId) return;
+        applyTvProfileSwitch(state.pendingProfileId, inp ? inp.value : '').catch(function (err) {
+          if (errEl) {
+            errEl.textContent = (err && err.message) || 'Profil PIN kodu hatalı.';
+            errEl.hidden = false;
+          }
+        });
+      });
+    }
   }
 
   function bootstrap() {
@@ -1194,7 +1351,16 @@
 
     if (autoBase) {
       connectCompanion(autoBase, true).then(function (ok) {
-        if (ok) renderView('content');
+        if (ok) {
+          renderView('content');
+          if (!state.profileGateShown) {
+            loadCompanionProfiles().then(function (list) {
+              if (list && list.length > 0 && !state.profileGateShown) {
+                openProfileGate(true);
+              }
+            });
+          }
+        }
       }).catch(function () {
         updateStatusBar();
       });

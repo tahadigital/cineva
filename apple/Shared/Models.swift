@@ -510,6 +510,7 @@ public struct UserProfile: Identifiable, Codable, Hashable, Sendable {
     public var name: String
     public var avatarColor: String
     public var isKids: Bool
+    public var ageLimit: Int
     public var hasPin: Bool
     public var pinHash: String
     public var active: Bool
@@ -519,17 +520,42 @@ public struct UserProfile: Identifiable, Codable, Hashable, Sendable {
         name: String,
         avatarColor: String = "#7C3AED",
         isKids: Bool = false,
+        ageLimit: Int? = nil,
         hasPin: Bool = false,
         pinHash: String = "",
         active: Bool = false
     ) {
+        let resolvedAge: Int
+        if let ageLimit {
+            resolvedAge = ageLimit <= 7 ? 7 : (ageLimit <= 13 ? 13 : (ageLimit <= 16 ? 16 : 18))
+        } else {
+            resolvedAge = isKids ? 7 : 18
+        }
         self.id = id
         self.name = name
         self.avatarColor = avatarColor
-        self.isKids = isKids
+        self.ageLimit = resolvedAge
+        self.isKids = isKids || resolvedAge <= 7
         self.hasPin = hasPin
         self.pinHash = pinHash
         self.active = active
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, avatarColor, isKids, ageLimit, hasPin, pinHash, active
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let name = try c.decode(String.self, forKey: .name)
+        let avatarColor = (try? c.decode(String.self, forKey: .avatarColor)) ?? "#7C3AED"
+        let isKids = (try? c.decode(Bool.self, forKey: .isKids)) ?? false
+        let ageLimit = try? c.decodeIfPresent(Int.self, forKey: .ageLimit)
+        let hasPin = (try? c.decode(Bool.self, forKey: .hasPin)) ?? false
+        let pinHash = (try? c.decode(String.self, forKey: .pinHash)) ?? ""
+        let active = (try? c.decode(Bool.self, forKey: .active)) ?? false
+        self.init(id: id, name: name, avatarColor: avatarColor, isKids: isKids, ageLimit: ageLimit, hasPin: hasPin, pinHash: pinHash, active: active)
     }
 }
 

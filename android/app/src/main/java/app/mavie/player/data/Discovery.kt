@@ -57,19 +57,95 @@ private val tmdbGenres = mapOf(
     9648 to "Mystery", 10749 to "Romance", 878 to "Sci-Fi", 53 to "Thriller",
     10759 to "Action", 10765 to "Sci-Fi",
 )
-private val discoveryPrefix = Regex("^\\s*(?:tr|en|us|uk|de|fr|es|vip)\\s*[:|]\\s*")
-private val discoveryTechnicalLabels = Regex("\\b(?:19|20)\\d{2}\\b|\\b(?:tr|en|trsub|eng|turkce|altyazili|dublaj|uhd|fhd|hd|4k|1080p|720p)\\b")
-private val discoveryNonAlphanumeric = Regex("[^a-z0-9]")
 private val discoveryTitleSeparator = Regex("\\s+[|/]\\s+|\\s+\\([^)]*\\)\\s*")
 private val discoveryGenreSeparator = Regex("[,/|&]")
+private val discoveryPrefixTokens = hashSetOf("tr", "en", "us", "uk", "de", "fr", "es", "vip")
+private val discoveryTechTokens = hashSetOf(
+    "tr", "en", "trsub", "eng", "turkce", "altyazili", "dublaj", "uhd", "fhd", "hd", "4k", "1080p", "720p",
+)
 
-internal fun discoveryKey(value: String): String = fold(value)
-    .replace(discoveryPrefix, "")
-    .replace(discoveryTechnicalLabels, " ")
-    .replace(discoveryNonAlphanumeric, "")
+private fun isDiscoveryTechToken(s: String, start: Int, end: Int): Boolean {
+    val len = end - start
+    if (len == 4) {
+        val c0 = s[start]
+        val c1 = s[start + 1]
+        val c2 = s[start + 2]
+        val c3 = s[start + 3]
+        if (((c0 == '1' && c1 == '9') || (c0 == '2' && c1 == '0')) && c2 in '0'..'9' && c3 in '0'..'9') {
+            return true
+        }
+    }
+    if (len !in 2..9) return false
+    return s.substring(start, end) in discoveryTechTokens
+}
 
-private fun discoveryTitles(name: String) =
-    (listOf(name) + name.split(discoveryTitleSeparator)).map(::discoveryKey).filter { it.length >= 2 }.toSet()
+internal fun discoveryKey(value: String): String {
+    val s = fold(value)
+    val n = s.length
+    var start = 0
+    var p = 0
+    while (p < n && s[p].isWhitespace()) p++
+    val tokStart = p
+    while (p < n && s[p] in 'a'..'z') p++
+    val tokLen = p - tokStart
+    if (tokLen == 2 || tokLen == 3) {
+        val tok = s.substring(tokStart, p)
+        if (tok in discoveryPrefixTokens) {
+            var q = p
+            while (q < n && s[q].isWhitespace()) q++
+            if (q < n && (s[q] == ':' || s[q] == '|')) {
+                q++
+                while (q < n && s[q].isWhitespace()) q++
+                start = q
+            }
+        }
+    }
+    val out = StringBuilder(n - start)
+    var i = start
+    while (i < n) {
+        val c = s[i]
+        if ((c in 'a'..'z') || (c in '0'..'9') || c == '_') {
+            val wStart = i
+            var hasUnderscore = c == '_'
+            i++
+            while (i < n) {
+                val ch = s[i]
+                if ((ch in 'a'..'z') || (ch in '0'..'9')) {
+                    i++
+                } else if (ch == '_') {
+                    hasUnderscore = true
+                    i++
+                } else {
+                    break
+                }
+            }
+            if (hasUnderscore || !isDiscoveryTechToken(s, wStart, i)) {
+                for (k in wStart until i) {
+                    val ch = s[k]
+                    if (ch != '_') out.append(ch)
+                }
+            }
+        } else {
+            i++
+        }
+    }
+    return out.toString()
+}
+
+private fun discoveryTitles(name: String, primaryKey: String = discoveryKey(name)): Set<String> {
+    if ('|' !in name && '/' !in name && '(' !in name) {
+        return if (primaryKey.length >= 2) setOf(primaryKey) else emptySet()
+    }
+    val result = LinkedHashSet<String>(4)
+    if (primaryKey.length >= 2) result.add(primaryKey)
+    for (part in name.split(discoveryTitleSeparator)) {
+        if (part != name) {
+            val key = discoveryKey(part)
+            if (key.length >= 2) result.add(key)
+        }
+    }
+    return result
+}
 
 private val discoveryGenreAliases = buildMap<String, String> {
     for ((english, turkish) in discoveryGenres) {
@@ -117,17 +193,54 @@ internal class DiscoveryFeed internal constructor(
     private val stateLock = Any()
     private val _updates = MutableStateFlow(0L)
     val updates = _updates.asStateFlow()
-    private var data = runCatching { JSONObject(file.readText()) }.getOrDefault(JSONObject())
+    private var loaded = false
+    private var data = JSONObject()
     private var job: Job? = null
     private var attempt = 0L
 
-    fun snapshot(): JSONObject = synchronized(stateLock) {
+    private fun ensureLoadedLocked(): JSONObject {
+        if (!loaded) {
+            data = runCatching {
+                if (file.exists()) JSONObject(file.readText()) else JSONObject()
+            }.getOrDefault(JSONObject())
+            loaded = true
+        }
+        return data
+    }
+
+    fun fileStamp(): String = synchronized(stateLock) {
+        if (file.exists()) {
+            "file:${file.lastModified()}:${file.length()}"
+        } else if (loaded) {
+            "mem:${data.optDouble("updatedAt", 0.0)}:${data.optJSONArray("metas")?.length() ?: 0}:${data.optJSONArray("charts")?.length() ?: 0}"
+        } else {
+            "missing"
+        }
+    }
+
+    fun triggerRefreshIfNeeded() = synchronized(stateLock) {
         val now = System.currentTimeMillis()
-        if (scope.isActive && now - data.optDouble("updatedAt", 0.0) * 1000 > 6 * 3600000 && job?.isActive != true && now - attempt > 900000) {
+        val lastUpdatedMs = if (loaded) {
+            (data.optDouble("updatedAt", 0.0) * 1000).toLong()
+        } else if (file.exists()) {
+            file.lastModified()
+        } else {
+            0L
+        }
+        if (scope.isActive && now - lastUpdatedMs > 6 * 3600000 && job?.isActive != true && now - attempt > 900000) {
             attempt = now
             job = scope.launch { refresh() }
         }
-        data
+    }
+
+    fun snapshot(): JSONObject = synchronized(stateLock) {
+        val current = ensureLoadedLocked()
+        val now = System.currentTimeMillis()
+        if (scope.isActive && now - current.optDouble("updatedAt", 0.0) * 1000 > 6 * 3600000 && job?.isActive != true && now - attempt > 900000) {
+            attempt = now
+            job = scope.launch { refresh() }
+        }
+        current
     }
 
     fun close() {
@@ -160,7 +273,7 @@ internal class DiscoveryFeed internal constructor(
 
     private suspend fun refresh() = refreshMutex.withLock {
         coroutineScope {
-            val previousData = synchronized(stateLock) { data }
+            val previousData = synchronized(stateLock) { ensureLoadedLocked() }
             val year = LocalDate.now(IstanbulZone).year
             val specs = listOf("movie", "series").flatMap { kind ->
                 listOf(Triple(kind, "top", ""), Triple(kind, "year", "/genre=$year"), Triple(kind, "year", "/genre=${year - 1}")) +
@@ -303,6 +416,7 @@ internal class DiscoveryFeed internal constructor(
             if (!temp.renameTo(file)) return@coroutineScope
             synchronized(stateLock) {
                 data = updated
+                loaded = true
             }
             _updates.value = System.currentTimeMillis()
         }
@@ -425,12 +539,16 @@ internal fun buildDiscovery(
 ): DiscoveryResult {
     checkCancelled()
     val candidates = catalog.filter { it.kind == MediaKind.VOD || it.kind == MediaKind.SERIES }
-    val index = HashMap<Pair<MediaKind, String>, MutableList<MediaItem>>()
-    for (item in candidates) {
+    val index = HashMap<Pair<MediaKind, String>, MutableList<MediaItem>>(candidates.size)
+    val primaryKeys = Array(candidates.size) { "" }
+    for (i in candidates.indices) {
         checkCancelled()
-        for (title in discoveryTitles(item.name)) index.getOrPut(item.kind to title) { mutableListOf() }.add(item)
+        val item = candidates[i]
+        val key = discoveryKey(item.name)
+        primaryKeys[i] = key
+        for (title in discoveryTitles(item.name, key)) index.getOrPut(item.kind to title) { mutableListOf() }.add(item)
     }
-    val extraGenres = HashMap<String, String>()
+    val extraGenres = HashMap<String, Set<String>>()
     val releaseDates = HashMap<String, String>()
     val ranks = HashMap<String, Int>()
     fun match(meta: JSONObject): MediaItem? {
@@ -455,7 +573,8 @@ internal fun buildDiscovery(
             val item = match(meta) ?: continue
             val g = meta.optJSONArray("genres")?.let { a -> (0 until a.length()).joinToString(",") { a.optString(it) } }
                 ?: meta.optString("genre")
-            if (discoveryGenreSet(g).isNotEmpty()) extraGenres[item.id] = discoveryGenreSet(g).joinToString(",")
+            val parsedGenres = discoveryGenreSet(g)
+            if (parsedGenres.isNotEmpty()) extraGenres[item.id] = parsedGenres
             meta.optString("released").takeIf { it.length >= 10 && it != "null" }?.let { releaseDates[item.id] = it.take(10) }
             meta.optInt("globalRank", 0).takeIf { it > 0 }?.let { ranks[item.id] = it }
         }
@@ -463,16 +582,26 @@ internal fun buildDiscovery(
     applyMeta(feed.optJSONArray("metas"))
     applyMeta(feed.optJSONArray("charts"))
 
-    fun genresFor(item: MediaItem) = discoveryGenreSet(extraGenres[item.id] ?: item.genres)
+    val rawGenreCache = HashMap<String, Set<String>>(256)
+    fun genresFor(item: MediaItem): Set<String> =
+        extraGenres[item.id] ?: if (item.genres.isBlank()) emptySet() else rawGenreCache.getOrPut(item.genres) { discoveryGenreSet(item.genres) }
+
     val unique = linkedMapOf<Triple<MediaKind, String, String>, MediaItem>()
-    for (item in candidates) {
+    for (i in candidates.indices) {
         checkCancelled()
-        val token = Triple(item.kind, discoveryKey(item.name), item.year)
+        val item = candidates[i]
+        val token = Triple(item.kind, primaryKeys[i], item.year)
         val prev = unique[token]
         if (prev == null || genresFor(item).size > genresFor(prev).size) unique[token] = item
     }
     val pool = unique.values.toList()
-    val byId = (catalog + pool).associateBy { it.id }
+    val neededIds = HashSet<String>(history.size)
+    for (entry in history) neededIds.add(entry.parentId ?: entry.id)
+    val byId = HashMap<String, MediaItem>(neededIds.size)
+    if (neededIds.isNotEmpty()) {
+        for (item in catalog) if (item.id in neededIds) byId[item.id] = item
+        for (item in pool) if (item.id in neededIds) byId[item.id] = item
+    }
     val watched = hashSetOf<String>()
     val weights = HashMap<String, Double>()
     val seeds = mutableListOf<MediaItem>()
@@ -489,8 +618,9 @@ internal fun buildDiscovery(
             ChronoUnit.DAYS.between(d, today).coerceAtLeast(0).toDouble()
         } ?: 30.0
         affinity *= 0.5.pow(days / 90.0)
-        for (g in genresFor(item)) weights[g] = (weights[g] ?: 0.0) + affinity
-        if (genresFor(item).isNotEmpty()) seeds.add(item)
+        val itemGenres = genresFor(item)
+        for (g in itemGenres) weights[g] = (weights[g] ?: 0.0) + affinity
+        if (itemGenres.isNotEmpty()) seeds.add(item)
     }
 
     fun score(item: MediaItem) = genresFor(item).sumOf { weights[it] ?: 0.0 } +
@@ -499,8 +629,9 @@ internal fun buildDiscovery(
     val cutoff = today.minusDays(365)
     val fresh = pool.filter { item ->
         val y = item.year.toIntOrNull()
+        if (y == null || y !in (today.year - 1)..today.year) return@filter false
         val r = releaseDates[item.id]?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-        y != null && y in (today.year - 1)..today.year && (if (r != null) !r.isBefore(cutoff) && !r.isAfter(today) else y == today.year)
+        if (r != null) !r.isBefore(cutoff) && !r.isAfter(today) else y == today.year
     }.sortedWith(compareByDescending<MediaItem> { releaseDates[it.id] ?: it.year }.thenBy { ranks[it.id] ?: 999 })
 
     val charts = feed.optJSONArray("charts") ?: JSONArray()
@@ -510,7 +641,7 @@ internal fun buildDiscovery(
     val isTmdbChart = feed.optString("chartSource") == "tmdb" ||
         (chartObjs.isNotEmpty() && chartObjs.all { it.optString("source") == "tmdb" })
 
-    val ranked = pool.sortedByDescending(::score)
+    val ranked = pool.map { it to score(it) }.sortedByDescending { it.second }.map { it.first }
     val personalByKind = hashMapOf(MediaKind.VOD to mutableListOf<MediaItem>(), MediaKind.SERIES to mutableListOf<MediaItem>())
     val byGenre = HashMap<Pair<MediaKind, String>, MutableList<MediaItem>>()
     for (item in ranked) {

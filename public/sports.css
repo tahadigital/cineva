@@ -134,4 +134,66 @@
 @media (prefers-reduced-motion: reduce) {
   .sports-dates a, .sports-tabs button, .sports-channel { transition: none; transform: none; }
   .sports-dates a:hover, .sports-tabs button:hover, .sports-channel.playable:hover, .sports-channel.playable:active { transform: none; }
+  .live-now-dot { animation: none; }
+}
+.sports-spotlight-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.sports-spotlight.is-live {
+  border-color: rgba(34, 211, 238, 0.42);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 20px 54px rgba(6, 182, 212, 0.16);
+}
+.sports-event-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sports-event.is-live {
+  background: linear-gradient(90deg, rgba(6, 182, 212, 0.11), rgba(124, 58, 237, 0.05) 55%, transparent);
+  padding-inline: 12px;
+  border-radius: 12px;
+  border-left: 3px solid #22d3ee;
+}
+.live-now-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.18);
+  border: 1px solid rgba(248, 113, 113, 0.48);
+  color: #fecaca;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.live-now-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f87171;
+  box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.72);
+  animation: mavieLivePulse 1.6s ease-out infinite;
+  flex: none;
+}
+.sports-tabs button.live-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-color: rgba(248, 113, 113, 0.36);
+  color: #fee2e2;
+}
+.sports-tabs button.live-filter-btn[aria-pressed="true"] .live-now-dot {
+  background: #ffffff;
+}
+@keyframes mavieLivePulse {
+  0% { box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.72); }
+  70% { box-shadow: 0 0 0 7px rgba(248, 113, 113, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(248, 113, 113, 0); }
 }

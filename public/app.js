@@ -5,7 +5,30 @@ const $=selector=>document.querySelector(selector);
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=new Intl.NumberFormat('tr-TR');
 const kindNames={live:'Canlı TV',vod:'Film',series:'Dizi',episode:'Bölüm'};
-const state={status:null,route:'home',params:new URLSearchParams(),renderId:0,items:new Map(),detail:null,playlists:[],player:null,hls:null,progressTimer:null,pingTimer:null,syncTimer:null,searchTimer:null,playGeneration:0,playClient:Date.now().toString(36)+Math.random().toString(36).slice(2),seekTimer:null,waitingTimer:null,videoClickTimer:null,playbackRate:1,videoCover:false,sleepTimer:null,sleepUntil:0,osdTimer:null,multiHls:[],multiSids:[],multiPingTimer:null,multiGen:0};
+const NIGHT_MODE_KEY='mavie:nightMode:v1';
+function loadNightMode(){try{return typeof localStorage!=='undefined'&&localStorage.getItem(NIGHT_MODE_KEY)==='1';}catch{return false;}}
+function saveNightMode(enabled){const next=Boolean(enabled);state.nightMode=next;try{if(typeof localStorage!=='undefined')localStorage.setItem(NIGHT_MODE_KEY,next?'1':'0');}catch{}return next;}
+let _cachedCapabilities=null;
+function detectPlaybackCapabilities(){
+  if(_cachedCapabilities)return _cachedCapabilities;
+  const mse=typeof window!=='undefined'?(window.MediaSource||window.ManagedMediaSource):null;
+  const probeVideo=typeof document!=='undefined'&&typeof document.createElement==='function'?document.createElement('video'):null;
+  const canType=(mime)=>{
+    let ok=false;
+    try{if(mse&&typeof mse.isTypeSupported==='function'&&mse.isTypeSupported(mime))ok=true;}catch{}
+    try{if(!ok&&probeVideo&&typeof probeVideo.canPlayType==='function'){const r=probeVideo.canPlayType(mime);if(r==='probably'||r==='maybe')ok=true;}}catch{}
+    return ok;
+  };
+  const fmp4=canType('video/mp4; codecs="avc1.640028"');
+  const hevc=canType('video/mp4; codecs="hvc1.1.6.L153.B0"')||canType('video/mp4; codecs="hvc1.1.6.L120.90"')||canType('video/mp4; codecs="hev1.1.6.L120.90"');
+  const hevc10=canType('video/mp4; codecs="hvc1.2.4.L153.B0"')||canType('video/mp4; codecs="hvc1.2.4.L150.B0"');
+  const av1=canType('video/mp4; codecs="av01.0.12M.08"')||canType('video/mp4; codecs="av01.0.08M.08"');
+  const vp9=canType('video/mp4; codecs="vp09.00.41.08"');
+  const dpr=Number(typeof window!=='undefined'?window.devicePixelRatio:1)||1;
+  _cachedCapabilities={hevc,hevc10,fmp4,av1,vp9,dpr:Math.round(dpr*100)/100};
+  return _cachedCapabilities;
+}
+const state={status:null,route:'home',params:new URLSearchParams(),renderId:0,items:new Map(),detail:null,playlists:[],player:null,hls:null,progressTimer:null,pingTimer:null,syncTimer:null,searchTimer:null,playGeneration:0,playClient:Date.now().toString(36)+Math.random().toString(36).slice(2),seekTimer:null,waitingTimer:null,videoClickTimer:null,playbackRate:1,videoCover:false,quality:'max',nightMode:loadNightMode(),sleepTimer:null,sleepUntil:0,osdTimer:null,multiHls:[],multiSids:[],multiPingTimer:null,multiGen:0};
 function hydrateIcons(root=document){root.querySelectorAll('[data-icon]').forEach(el=>{el.innerHTML=icon(el.dataset.icon);});}
 async function api(path,options={}){
   const timeoutMs=options.timeoutMs??30000;
@@ -239,7 +262,56 @@ function closeDialog(id){
   restoreDialogFocus(id);
 }
 async function openDetail(id){const dialog=$('#detailDialog');$('#detailContent').innerHTML='<div class="initial-loading" style="min-height:320px"><span class="spinner"></span><p>Ayrıntılar getiriliyor…</p></div>';openDialog('detailDialog');try{const data=await api(`/api/items/${encodeURIComponent(id)}`);if(!dialog.open)return;remember([data.item]);state.detail=data;renderDetail(data);if(data.item?.kind==='live')loadEpg(id);}catch(error){$('#detailContent').innerHTML=empty('Ayrıntılar getirilemedi',error.message,'alert');}}
-function renderDetail(data){const item=data.item,info=data.info||{},seasons=data.seasons||[];remember(seasons.flatMap(s=>s.episodes||[]));const backdrop=imageUrl(info.backdrop);$('#detailContent').innerHTML=`<div class="detail-cover">${backdrop?`<img src="${esc(backdrop)}" alt="" loading="lazy">`:''}</div><div class="detail-main"><div class="detail-poster">${art(item)}</div><div class="detail-copy"><span class="eyebrow">${esc(kindNames[item.kind]||'KÜTÜPHANE')}</span><h2>${esc(item.name)}</h2><div class="detail-meta">${info.year||item.year?`<span>${esc(info.year||item.year)}</span>`:''}${info.rating||item.rating?`<span class="rating">★ ${esc(info.rating||item.rating)}</span>`:''}${info.duration?`<span>${esc(typeof info.duration==='number'?minutes(info.duration):info.duration)}</span>`:''}${info.genre?`<span>${esc(info.genre)}</span>`:''}</div><div class="detail-actions">${item.kind!=='series'?button(icon('play')+(item.progress?.position&&!item.progress?.completed&&item.kind!=='live'?'Devam et · '+time(item.progress.position):item.kind==='live'?'Yayını aç':'İzlemeye başla'),'play',`data-id="${esc(item.id)}"`,''):''}<button class="icon-button ${item.favorite?'active':''}" data-action="favorite" data-id="${esc(item.id)}" aria-label="Favori">${icon('heart')}</button><button class="icon-button" data-action="add-list" data-id="${esc(item.id)}" aria-label="Listeye ekle" title="Listeye ekle">${icon('plus')}</button>${item.progress?.position?`<button class="icon-button" data-action="clear-progress" data-id="${esc(item.id)}" title="İzleme kaydını sıfırla" aria-label="İzleme kaydını sıfırla">${icon('refresh')}</button>`:''}</div></div></div><div class="detail-body">${info.plot?`<p class="detail-plot">${esc(info.plot)}</p>`:'<p class="detail-plot">Bu içerik için sağlayıcından açıklama gelmedi.</p>'}<div class="detail-credits">${info.director?`<div><strong>Yönetmen</strong> ${esc(info.director)}</div>`:''}${info.cast?`<div><strong>Oyuncular</strong> ${esc(info.cast)}</div>`:''}${item.categoryName?`<div><strong>Kategori</strong> ${esc(item.categoryName)}</div>`:''}</div>${item.kind==='series'?`<section class="episode-section"><div class="section-heading"><h2>Bölümler</h2>${seasons.length?`<select class="season-select" id="seasonSelect" aria-label="Sezon seç">${seasons.map((season,index)=>`<option value="${index}">${esc(season.name||`${season.season}. Sezon`)} · ${(season.episodes||[]).length} bölüm</option>`).join('')}</select>`:''}</div><div id="episodeList">${seasons.length?episodesHtml(seasons[0]):empty('Henüz bölüm görünmüyor','Sağlayıcından bu diziye ait bölüm gelmedi.','series')}</div></section>`:''}${item.kind==='live'?'<section class="episode-section"><div class="section-heading"><h2>Yayın akışı</h2></div><div id="epgContent" class="muted" style="font-size:11px">Program bilgisi aranıyor…</div></section>':''}</div>`;$('#seasonSelect')?.addEventListener('change',e=>{$('#episodeList').innerHTML=episodesHtml(seasons[Number(e.target.value)]);});}
+function formatVideoCodecLabel(raw){
+  const c=String(raw||'').trim().toLowerCase();
+  if(!c)return '';
+  if(['hevc','h265','hvc1','hev1','dvh1','dvhe'].includes(c))return 'HEVC';
+  if(['h264','avc','avc1'].includes(c))return 'H.264';
+  if(['av1','av01'].includes(c))return 'AV1';
+  if(['vp9','vp09'].includes(c))return 'VP9';
+  return c.toUpperCase();
+}
+function formatHdrLabel(hdrFormat,hdrFlag){
+  const fmt=String(hdrFormat||'').trim().toLowerCase();
+  if(fmt==='dovi'||fmt==='dolby_vision'||fmt==='dolbyvision')return 'Dolby Vision';
+  if(fmt==='hdr10+'||fmt==='hdr10plus')return 'HDR10+';
+  if(fmt==='hdr10'||fmt==='pq'||fmt==='smpte2084')return 'HDR10';
+  if(fmt==='hlg'||fmt==='arib-std-b67')return 'HLG';
+  return hdrFlag?'HDR':'';
+}
+function buildDetailTechBadges(data){
+  const item=data?.item||{},info=data?.info||{},ms=data?.mediaSummary||item.mediaSummary||info.mediaSummary||null,tr=data?.tracks||item.tracks||null;
+  const badges=[];
+  const seen=new Set();
+  const push=(label,cls='')=>{
+    const text=String(label||'').trim();
+    if(!text||seen.has(text.toLowerCase()))return;
+    seen.add(text.toLowerCase());
+    badges.push({label:text,cls});
+  };
+  const w=Number(ms?.width||tr?.width||info.width||item.width)||0;
+  const h=Number(ms?.height||tr?.height||info.height||item.height)||0;
+  const resTag=ms?.resolution||formatResolutionTag(w,h);
+  if(resTag)push(resTag,'res');
+  const hdrLabel=formatHdrLabel(ms?.hdrFormat||tr?.hdrFormat||info.hdrFormat,Boolean(ms?.hdr||tr?.hdr||info.hdr));
+  if(hdrLabel)push(hdrLabel,'hdr');
+  const vCodec=formatVideoCodecLabel(ms?.videoCodec||tr?.videoCodec||info.videoCodec||item.videoCodec);
+  if(vCodec)push(vCodec,'codec');
+  const firstAudio=Array.isArray(tr?.audio)?tr.audio[0]:null;
+  const aCodec=String(ms?.audioCodec||firstAudio?.codec||info.audioCodec||item.audioCodec||'').trim().toUpperCase();
+  const aChan=String(ms?.audioChannels||firstAudio?.channels||info.audioChannels||'').trim();
+  const audioLabel=ms?.audioSummary||(aCodec?(aChan?`${aCodec} ${aChan}`:aCodec):'');
+  if(audioLabel)push(audioLabel,'audio');
+  const audioCount=Number(ms?.audioCount||(Array.isArray(tr?.audio)?tr.audio.length:0))||0;
+  if(audioCount>1)push(`${audioCount} Ses`,'audio');
+  const subCount=Number(ms?.subtitleCount??(Array.isArray(tr?.subtitles)?tr.subtitles.length:(Array.isArray(info.subtitles)?info.subtitles.length:0)))||0;
+  const hasTrSub=Boolean(ms?.hasTurkishSub||(Array.isArray(tr?.subtitles)&&tr.subtitles.some(s=>String(s?.language||'').toLowerCase()==='tur')));
+  if(subCount>0)push(hasTrSub?`${subCount} Altyazı (TR)`:`${subCount} Altyazı`,'sub');
+  const chapterCount=Number(ms?.chapterCount||(Array.isArray(tr?.chapters)?tr.chapters.length:0))||0;
+  if(chapterCount>0)push(`${chapterCount} Bölüm`,'chapter');
+  return badges;
+}
+function renderDetail(data){const item=data.item,info=data.info||{},seasons=data.seasons||[];remember(seasons.flatMap(s=>s.episodes||[]));const backdrop=imageUrl(info.backdrop);const techBadges=buildDetailTechBadges(data);const techHtml=techBadges.length?`<div class="detail-tech-badges" aria-label="Medya kalite özellikleri">${techBadges.map(b=>`<span class="tech-badge${b.cls?' tech-badge-'+b.cls:''}">${esc(b.label)}</span>`).join('')}</div>`:'';$('#detailContent').innerHTML=`<div class="detail-cover">${backdrop?`<img src="${esc(backdrop)}" alt="" loading="lazy">`:''}</div><div class="detail-main"><div class="detail-poster">${art(item)}</div><div class="detail-copy"><span class="eyebrow">${esc(kindNames[item.kind]||'KÜTÜPHANE')}</span><h2>${esc(item.name)}</h2><div class="detail-meta">${info.year||item.year?`<span>${esc(info.year||item.year)}</span>`:''}${info.rating||item.rating?`<span class="rating">★ ${esc(info.rating||item.rating)}</span>`:''}${info.duration?`<span>${esc(typeof info.duration==='number'?minutes(info.duration):info.duration)}</span>`:''}${info.genre?`<span>${esc(info.genre)}</span>`:''}</div>${techHtml}<div class="detail-actions">${item.kind!=='series'?button(icon('play')+(item.progress?.position&&!item.progress?.completed&&item.kind!=='live'?'Devam et · '+time(item.progress.position):item.kind==='live'?'Yayını aç':'İzlemeye başla'),'play',`data-id="${esc(item.id)}"`,''):''}<button class="icon-button ${item.favorite?'active':''}" data-action="favorite" data-id="${esc(item.id)}" aria-label="Favori">${icon('heart')}</button><button class="icon-button" data-action="add-list" data-id="${esc(item.id)}" aria-label="Listeye ekle" title="Listeye ekle">${icon('plus')}</button>${item.progress?.position?`<button class="icon-button" data-action="clear-progress" data-id="${esc(item.id)}" title="İzleme kaydını sıfırla" aria-label="İzleme kaydını sıfırla">${icon('refresh')}</button>`:''}</div></div></div><div class="detail-body">${info.plot?`<p class="detail-plot">${esc(info.plot)}</p>`:'<p class="detail-plot">Bu içerik için sağlayıcından açıklama gelmedi.</p>'}<div class="detail-credits">${info.director?`<div><strong>Yönetmen</strong> ${esc(info.director)}</div>`:''}${info.cast?`<div><strong>Oyuncular</strong> ${esc(info.cast)}</div>`:''}${item.categoryName?`<div><strong>Kategori</strong> ${esc(item.categoryName)}</div>`:''}</div>${item.kind==='series'?`<section class="episode-section"><div class="section-heading"><h2>Bölümler</h2>${seasons.length?`<select class="season-select" id="seasonSelect" aria-label="Sezon seç">${seasons.map((season,index)=>`<option value="${index}">${esc(season.name||`${season.season}. Sezon`)} · ${(season.episodes||[]).length} bölüm</option>`).join('')}</select>`:''}</div><div id="episodeList">${seasons.length?episodesHtml(seasons[0]):empty('Henüz bölüm görünmüyor','Sağlayıcından bu diziye ait bölüm gelmedi.','series')}</div></section>`:''}${item.kind==='live'?'<section class="episode-section"><div class="section-heading"><h2>Yayın akışı</h2></div><div id="epgContent" class="muted" style="font-size:11px">Program bilgisi aranıyor…</div></section>':''}</div>`;$('#seasonSelect')?.addEventListener('change',e=>{$('#episodeList').innerHTML=episodesHtml(seasons[Number(e.target.value)]);});}
 function episodesHtml(season){return `<div class="episode-list">${(season.episodes||[]).map((episode,index)=>`<div class="episode-row"><span class="episode-number">${esc(episode.episode||index+1)}</span><div class="episode-copy"><strong>${esc(episode.name)}</strong><small>${episode.progress?.completed?'İzlendi':episode.progress?.position?'Kaldığın yer · '+time(episode.progress.position):'İzlemeye hazır'}</small>${episode.progress?.position?`<div class="progress-inline"><span style="width:${progressPercent(episode)}%"></span></div>`:''}</div><button class="icon-button" data-action="add-list" data-id="${esc(episode.id)}" title="Listeye ekle" aria-label="Listeye ekle">${icon('plus')}</button><button class="icon-button episode-play" data-action="play" data-id="${esc(episode.id)}" aria-label="${esc(episode.name)} oynat">${icon('play')}</button></div>`).join('')}</div>`;}
 async function loadEpg(id){try{const data=await api(`/api/epg/${encodeURIComponent(id)}`);if(state.detail?.item?.id!==id||!$('#epgContent'))return;const programs=(data.programs||[]).slice(0,10);$('#epgContent').innerHTML=programs.length?`<div class="epg-list">${programs.map(p=>`<div class="epg-item"><div class="epg-time">${esc(epgTime(p.start))}<br>${esc(epgTime(p.end))}</div><div><div class="epg-title">${esc(p.title)}</div>${p.description?`<div class="epg-description">${esc(p.description)}</div>`:''}</div></div>`).join('')}</div>`:'Bu kanal için program bilgisi bulunmuyor.';}catch{$('#epgContent')&&($('#epgContent').textContent='Yayın akışı bilgisi alınamadı.');}}
 function epgTime(value){
@@ -256,14 +328,594 @@ function confirmDialog(title,description,onConfirm,label='Onayla'){const content
 async function clearProgress(id){await api(`/api/progress/${encodeURIComponent(id)}`,{method:'DELETE'});const item=itemFor(id);if(item)item.progress=null;closeDialog('listDialog');notify('İzleme kaydı sıfırlandı.');if(state.detail?.item?.id===id&&$('#detailDialog').open)renderDetail(state.detail);render();}
 async function importBackup(e){const file=e.target.files?.[0];if(!file)return;try{if(file.size>25*1024*1024)throw new Error('Yedek dosyası 25 MB’tan küçük olmalı.');const data=JSON.parse(await file.text());confirmDialog('Yedeği geri yükle?',`${file.name} dosyasındaki favoriler ve listeler kütüphanenle birleştirilecek. Aynı içeriklerin izleme konumu yedekteki konumla güncellenecek.`,async()=>{await api('/api/import',{method:'POST',body:{data}});notify('Kütüphanen geri yüklendi.');render();},'Geri yükle');}catch(error){notify('Yedek okunamadı: '+error.message,true);}finally{e.target.value='';}}
 async function exportBackup(){const response=await fetch('/api/export');if(!response.ok)throw new Error('Yedek indirilemedi.');const blob=await response.blob();const url=URL.createObjectURL(blob);const anchor=document.createElement('a');anchor.href=url;anchor.download=`mavie-yedek-${new Date().toISOString().slice(0,10)}.json`;anchor.click();setTimeout(()=>URL.revokeObjectURL(url),10000);notify('Kütüphane yedeğin indirildi.');}
-function playbackHint(mode){return mode==='direct'?'Doğrudan oynatma · Görüntü veya ses gelmezse uyumlu oynatmayı dene.':mode==='remux'?'Uyumlu oynatma · Video değiştirilmeden paketlenir. Ses sorunu varsa dönüştürmeyi dene.':'Dönüştürülerek oynatılıyor · Bu cihazın işlemcisi kullanılıyor.';}
-function updatePlaybackMode(player){document.querySelectorAll('[data-mode]').forEach(button=>{button.classList.toggle('active',button.dataset.mode===player.mode);button.disabled=!!player.localFile||(button.dataset.mode!=='direct'&&!state.status?.ffmpeg);});$('#playerHint').textContent=playbackHint(player.mode);}
-const playerPanels = [['#trackPanel', '#toggleTracks'], ['#modePanel', '#toggleModes'], ['#sleepPanel', '#toggleSleep'], ['#episodeDrawerPanel', '#toggleEpisodesDrawer']];
+function playbackHint(mode){return mode==='direct'?'Doğrudan oynatma · Görüntü veya ses gelmezse uyumlu oynatmayı dene.':mode==='remux'?'Uyumlu oynatma · Video kalitesi değiştirilmeden orijinal akışla paketlenir.':'Dönüştürülerek oynatılıyor · En yüksek uyumlu kalitede donanım hızlandırmalı akış.';}
+function formatResolutionTag(w,h){
+  const width=Number(w)||0,height=Number(h)||0;
+  if(!width&&!height)return '';
+  if(width>=3600||height>=2000)return '4K UHD';
+  if(width>=2400||height>=1350)return '1440p';
+  if(width>=1800||height>=1000)return '1080p';
+  if(width>=1200||height>=680)return '720p';
+  return `${width}×${height}`;
+}
+function updateQualityUi(player=state.player){
+  const info=player?.videoInfo||null;
+  const tracks=player?.tracks||null;
+  const video=$('#video');
+  const w=Number(info?.targetWidth||info?.width||tracks?.width||video?.videoWidth)||0;
+  const h=Number(info?.targetHeight||info?.height||tracks?.height||video?.videoHeight)||0;
+  const resTag=formatResolutionTag(w,h);
+  const parts=[];
+  if(resTag)parts.push(resTag);
+  const codecTag=formatVideoCodecLabel(info?.codec||info?.sourceCodec||tracks?.videoCodec);
+  if(codecTag)parts.push(codecTag);
+  const hdrTag=formatHdrLabel(info?.hdrFormat||tracks?.hdrFormat,Boolean(info?.hdr));
+  if(hdrTag)parts.push(hdrTag);
+  if(info?.encoder&&info.encoder!=='copy'&&info.encoder!=='direct'){
+    const encName=String(info.encoder).includes('videotoolbox')?'VideoToolbox':String(info.encoder);
+    parts.push(encName);
+  }else if(info?.packaging==='fmp4'||player?.mode==='remux'){
+    parts.push('Orijinal');
+  }
+  const summary=parts.join(' · ');
+  const badge=$('#playerQualityBadge');
+  if(badge){
+    badge.textContent=summary;
+    badge.hidden=!summary;
+  }
+  const modeInfo=$('#modeQualityInfo');
+  if(modeInfo){
+    modeInfo.textContent=summary||'Otomatik Maksimum';
+  }
+}
+function updatePlaybackMode(player){document.querySelectorAll('[data-mode]').forEach(button=>{button.classList.toggle('active',button.dataset.mode===player.mode);button.disabled=!!player.localFile||(button.dataset.mode!=='direct'&&!state.status?.ffmpeg);});$('#playerHint').textContent=playbackHint(player.mode);updateQualityUi(player);}
+const playerPanels = [['#trackPanel', '#toggleTracks'], ['#modePanel', '#toggleModes'], ['#sleepPanel', '#toggleSleep'], ['#episodeDrawerPanel', '#toggleEpisodesDrawer'], ['#chaptersPanel', '#chaptersBtn']];
 function setPlayerPanel(open = '') {
   for (const [panel, trigger] of playerPanels) {
     $(panel).hidden = panel !== open;
     $(trigger).setAttribute('aria-expanded', String(panel === open));
   }
+}
+
+// --- Chapters Menu & Seekbar Markers ---
+function normalizeChapters(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .map((ch, idx) => ({
+      index: Number.isFinite(Number(ch?.index)) ? Number(ch.index) : idx,
+      start: Math.max(0, Number(ch?.start) || 0),
+      end: Number.isFinite(Number(ch?.end)) ? Math.max(0, Number(ch.end)) : NaN,
+      title: String(ch?.title || '').trim() || `Bölüm ${idx + 1}`,
+    }))
+    .filter(ch => Number.isFinite(ch.start))
+    .sort((a, b) => a.start - b.start);
+}
+function findChapterAt(player, sec) {
+  const chapters = player?.chapters;
+  if (!Array.isArray(chapters) || !chapters.length || !Number.isFinite(sec)) return null;
+  let active = null;
+  for (let i = 0; i < chapters.length; i++) {
+    const ch = chapters[i];
+    if (sec + 0.05 >= ch.start) {
+      if (!Number.isFinite(ch.end) || sec < ch.end || i === chapters.length - 1) active = ch;
+      else active = ch;
+    } else break;
+  }
+  return active;
+}
+function renderChapterMarkers(player = state.player) {
+  const host = $('#seekChapterMarkers');
+  if (!host) return;
+  const chapters = player?.chapters || [];
+  const dur = Number(player?.duration) || 0;
+  if (!player || player.item?.kind === 'live' || !chapters.length || dur <= 0) {
+    host.innerHTML = '';
+    return;
+  }
+  host.innerHTML = chapters
+    .filter(ch => ch.start > 0.5 && ch.start < dur - 0.5)
+    .map(ch => `<span class="seek-chapter-tick" style="left:${Math.min(99.5, Math.max(0.5, (ch.start / dur) * 100)).toFixed(3)}%" title="${esc(ch.title)}"></span>`)
+    .join('');
+}
+function populateChaptersPanel(player = state.player) {
+  const listEl = $('#chaptersList');
+  const countEl = $('#chaptersCount');
+  if (!listEl) return;
+  const chapters = player?.chapters || [];
+  if (countEl) countEl.textContent = chapters.length ? `${chapters.length} sahne` : '';
+  if (!chapters.length) {
+    listEl.innerHTML = '<p class="player-hint">Bu içerikte gömülü sahne başlığı yok.</p>';
+    return;
+  }
+  const pos = actualPlaybackPosition(player);
+  const currentCh = findChapterAt(player, pos);
+  listEl.innerHTML = chapters.map((ch, i) => `
+    <button type="button" class="chapter-item${currentCh === ch ? ' active' : ''}" data-chapter-start="${ch.start}">
+      <span class="chapter-index">${i + 1}</span>
+      <span class="chapter-title">${esc(ch.title)}</span>
+      <time class="chapter-time">${esc(time(ch.start))}</time>
+    </button>
+  `).join('');
+  listEl.querySelectorAll('[data-chapter-start]').forEach(btn => btn.addEventListener('click', () => {
+    const startSec = Number(btn.dataset.chapterStart) || 0;
+    const title = btn.querySelector('.chapter-title')?.textContent || '';
+    setPlayerPanel();
+    seekTo(startSec).catch(error => notify(error.message, true));
+    if (title) showPlayerOsd(title);
+  }));
+}
+
+// --- Seekbar Hover Frame Preview (Choice 3=A Safe Mode + Local Canvas Capture) ---
+const PREVIEW_CACHE_LIMIT = 120;
+const previewCache = new Map();
+let previewTimer = null;
+let previewAbort = null;
+let previewHoverActive = false;
+let previewLocalVideo = null;
+let previewLocalCanvas = null;
+let previewLocalBusy = false;
+let previewLocalQueued = null;
+
+function setPreviewCacheEntry(key, entry) {
+  if (previewCache.has(key)) {
+    const prev = previewCache.get(key);
+    if (prev?.isObjectUrl && prev.url && prev.url !== entry.url && typeof URL !== 'undefined' && URL.revokeObjectURL) {
+      try { URL.revokeObjectURL(prev.url); } catch {}
+    }
+    previewCache.delete(key);
+  }
+  while (previewCache.size >= PREVIEW_CACHE_LIMIT) {
+    const oldestKey = previewCache.keys().next().value;
+    const oldest = previewCache.get(oldestKey);
+    if (oldest?.isObjectUrl && oldest.url && typeof URL !== 'undefined' && URL.revokeObjectURL) {
+      try { URL.revokeObjectURL(oldest.url); } catch {}
+    }
+    previewCache.delete(oldestKey);
+  }
+  previewCache.set(key, entry);
+}
+function hideSeekPreview() {
+  previewHoverActive = false;
+  clearTimeout(previewTimer);
+  previewTimer = null;
+  if (previewAbort) {
+    try { previewAbort.abort(); } catch {}
+    previewAbort = null;
+  }
+  const card = $('#seekPreviewCard');
+  if (card) card.hidden = true;
+}
+function clearPreviewCache() {
+  hideSeekPreview();
+  for (const entry of previewCache.values()) {
+    if (entry?.isObjectUrl && entry.url && typeof URL !== 'undefined' && URL.revokeObjectURL) {
+      try { URL.revokeObjectURL(entry.url); } catch {}
+    }
+  }
+  previewCache.clear();
+  previewLocalQueued = null;
+  previewLocalBusy = false;
+  if (previewLocalVideo) {
+    try { previewLocalVideo.pause?.(); previewLocalVideo.removeAttribute?.('src'); previewLocalVideo.load?.(); } catch {}
+    previewLocalVideo = null;
+  }
+  previewLocalCanvas = null;
+}
+function displayPreviewImage(url) {
+  const frame = $('#seekPreviewFrame');
+  const img = $('#seekPreviewImg');
+  if (!frame || !img) return;
+  if (url) {
+    img.src = url;
+    img.hidden = false;
+    if (img.style) img.style.display = '';
+    frame.hidden = false;
+  } else {
+    frame.hidden = true;
+  }
+}
+function captureLocalPreviewFrame(player, bucketSec, cacheKey) {
+  if (!player?.localFile || !player.blobUrl || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+  if (previewLocalBusy) {
+    previewLocalQueued = { player, bucketSec, cacheKey };
+    return;
+  }
+  previewLocalBusy = true;
+  const finish = () => {
+    previewLocalBusy = false;
+    const queued = previewLocalQueued;
+    previewLocalQueued = null;
+    if (queued && previewHoverActive && state.player === queued.player) {
+      captureLocalPreviewFrame(queued.player, queued.bucketSec, queued.cacheKey);
+    }
+  };
+  try {
+    if (!previewLocalVideo) {
+      previewLocalVideo = document.createElement('video');
+      previewLocalVideo.muted = true;
+      previewLocalVideo.playsInline = true;
+      previewLocalVideo.preload = 'auto';
+    }
+    if (!previewLocalCanvas) {
+      previewLocalCanvas = document.createElement('canvas');
+    }
+    const pv = previewLocalVideo;
+    const drawCurrent = () => {
+      try {
+        const vw = Number(pv.videoWidth) || 320;
+        const vh = Number(pv.videoHeight) || 180;
+        const tw = 320;
+        const th = Math.max(90, Math.min(240, Math.round(tw * (vh / vw))));
+        previewLocalCanvas.width = tw;
+        previewLocalCanvas.height = th;
+        const ctx = previewLocalCanvas.getContext?.('2d');
+        if (ctx) {
+          ctx.drawImage(pv, 0, 0, tw, th);
+          const dataUrl = previewLocalCanvas.toDataURL('image/jpeg', 0.72);
+          if (dataUrl && dataUrl.startsWith('data:image/')) {
+            setPreviewCacheEntry(cacheKey, { url: dataUrl, isObjectUrl: false });
+            if (previewHoverActive && state.player === player) displayPreviewImage(dataUrl);
+          }
+        }
+      } catch {}
+      finish();
+    };
+    const seekAndDraw = () => {
+      const target = Math.max(0, Math.min(bucketSec, Number.isFinite(pv.duration) ? Math.max(0, pv.duration - 0.1) : bucketSec));
+      if (Math.abs((Number(pv.currentTime) || 0) - target) < 0.15 && pv.readyState >= 2) {
+        drawCurrent();
+        return;
+      }
+      const onSeeked = () => { pv.removeEventListener?.('error', onErr); drawCurrent(); };
+      const onErr = () => { pv.removeEventListener?.('seeked', onSeeked); finish(); };
+      pv.addEventListener('seeked', onSeeked, { once: true });
+      pv.addEventListener('error', onErr, { once: true });
+      pv.currentTime = target;
+    };
+    if (pv.dataset?.blobUrl !== player.blobUrl) {
+      if (pv.dataset) pv.dataset.blobUrl = player.blobUrl;
+      const onLoaded = () => { pv.removeEventListener?.('error', onLoadErr); seekAndDraw(); };
+      const onLoadErr = () => { pv.removeEventListener?.('loadeddata', onLoaded); finish(); };
+      pv.addEventListener('loadeddata', onLoaded, { once: true });
+      pv.addEventListener('error', onLoadErr, { once: true });
+      pv.src = player.blobUrl;
+      pv.load?.();
+    } else if (pv.readyState >= 2) {
+      seekAndDraw();
+    } else {
+      pv.addEventListener('loadeddata', seekAndDraw, { once: true });
+    }
+  } catch {
+    finish();
+  }
+}
+function showSeekPreview(player, hoverSec, ratio) {
+  if (!player || state.player !== player || player.item?.kind === 'live' || !(player.duration > 0)) {
+    hideSeekPreview();
+    return;
+  }
+  const card = $('#seekPreviewCard');
+  const timeEl = $('#seekPreviewTime');
+  const chEl = $('#seekPreviewChapter');
+  const wrap = $('#seekBarWrap');
+  if (!card || !timeEl) return;
+
+  previewHoverActive = true;
+  const clampedRatio = Math.max(0, Math.min(1, Number(ratio) || 0));
+  const clampedSec = Math.max(0, Math.min(player.duration, Number(hoverSec) || 0));
+  timeEl.textContent = time(clampedSec);
+  const ch = findChapterAt(player, clampedSec);
+  if (chEl) {
+    if (ch?.title) {
+      chEl.textContent = ch.title;
+      chEl.hidden = false;
+    } else {
+      chEl.textContent = '';
+      chEl.hidden = true;
+    }
+  }
+  card.hidden = false;
+
+  if (wrap && typeof wrap.getBoundingClientRect === 'function' && card.style) {
+    const wrapRect = wrap.getBoundingClientRect();
+    const cardW = (typeof card.getBoundingClientRect === 'function' ? card.getBoundingClientRect().width : 0) || 210;
+    const half = cardW / 2;
+    const rawLeft = clampedRatio * (wrapRect.width || 0);
+    const clampedLeft = wrapRect.width > cardW + 12
+      ? Math.max(half + 4, Math.min(wrapRect.width - half - 4, rawLeft))
+      : (wrapRect.width || 0) / 2;
+    card.style.left = `${clampedLeft.toFixed(1)}px`;
+  }
+
+  const bucket = Math.max(0, Math.round(clampedSec / 2) * 2);
+  const cacheKey = `${player.id}|${bucket}`;
+  const cached = previewCache.get(cacheKey);
+  if (cached?.url) {
+    clearTimeout(previewTimer);
+    previewTimer = null;
+    displayPreviewImage(cached.url);
+    return;
+  }
+  if (cached?.unavailableUntil && cached.unavailableUntil > Date.now()) {
+    displayPreviewImage('');
+    return;
+  }
+
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(async () => {
+    previewTimer = null;
+    if (!previewHoverActive || state.player !== player) return;
+    if (player.localFile) {
+      captureLocalPreviewFrame(player, bucket, cacheKey);
+      return;
+    }
+    if (typeof fetch !== 'function') return;
+    if (previewAbort) {
+      try { previewAbort.abort(); } catch {}
+    }
+    previewAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const qs = new URLSearchParams({ t: String(bucket) });
+    if (player.sessionId) qs.set('sessionId', player.sessionId);
+    const url = `/api/preview/${encodeURIComponent(player.id)}?${qs.toString()}`;
+    try {
+      const res = await fetch(url, previewAbort ? { signal: previewAbort.signal } : undefined);
+      if (!previewHoverActive || state.player !== player) return;
+      if (res.status === 204 || !res.ok) {
+        setPreviewCacheEntry(cacheKey, { unavailableUntil: Date.now() + 3000 });
+        displayPreviewImage('');
+        return;
+      }
+      const ctype = String(res.headers?.get?.('content-type') || '');
+      if (ctype && !ctype.toLowerCase().includes('image/')) {
+        setPreviewCacheEntry(cacheKey, { unavailableUntil: Date.now() + 3000 });
+        displayPreviewImage('');
+        return;
+      }
+      const blob = typeof res.blob === 'function' ? await res.blob() : null;
+      if (!previewHoverActive || state.player !== player) return;
+      if (blob && blob.size > 0 && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        const objUrl = URL.createObjectURL(blob);
+        setPreviewCacheEntry(cacheKey, { url: objUrl, isObjectUrl: true });
+        displayPreviewImage(objUrl);
+      } else {
+        displayPreviewImage('');
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      if (previewHoverActive && state.player === player) displayPreviewImage('');
+    }
+  }, 90);
+}
+function updateSeekPreviewFromClientX(clientX, player = state.player) {
+  const slider = $('#seekRange');
+  if (!player || !slider || typeof slider.getBoundingClientRect !== 'function' || !(player.duration > 0)) return;
+  const rect = slider.getBoundingClientRect();
+  if (!rect || !(rect.width > 0)) return;
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  showSeekPreview(player, ratio * player.duration, ratio);
+}
+
+// --- Gece Modu (Dialogue Clarity & Smart Limiter Web Audio Graph) ---
+const nightAudioGraphs = typeof WeakMap === 'function' ? new WeakMap() : new Map();
+function isCrossOriginVideoSrc(video) {
+  try {
+    const src = String(video?.currentSrc || video?.src || '').trim();
+    if (!src || src.startsWith('blob:') || src.startsWith('/')) return false;
+    if (typeof location === 'undefined' || !location.origin || location.origin === 'null') return false;
+    const parsed = new URL(src, location.origin);
+    return parsed.origin !== location.origin;
+  } catch {
+    return false;
+  }
+}
+function updateNightModeUi() {
+  const btn = $('#nightModeBtn');
+  if (!btn) return;
+  const on = Boolean(state.nightMode);
+  btn.classList?.toggle('active', on);
+  btn.setAttribute('aria-pressed', String(on));
+  btn.title = on ? 'Gece Modu Açık (Diyalog netleştirme & ses dengeleme)' : 'Gece Modu (Diyalog netleştirme ve ses dengeleme)';
+}
+function ensureNightAudioGraph(video) {
+  if (!video) return null;
+  if (nightAudioGraphs.has(video)) return nightAudioGraphs.get(video);
+  const AudioCtx = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
+  if (typeof AudioCtx !== 'function') return null;
+  if (isCrossOriginVideoSrc(video)) return null;
+  try {
+    const ctx = new AudioCtx();
+    const source = ctx.createMediaElementSource(video);
+    const bypassGain = ctx.createGain();
+    bypassGain.gain.value = 1.0;
+
+    const highpass = ctx.createBiquadFilter();
+    highpass.type = 'highpass';
+    highpass.frequency.value = 75;
+    highpass.Q.value = 0.7;
+
+    const presence = ctx.createBiquadFilter();
+    presence.type = 'peaking';
+    presence.frequency.value = 2500;
+    presence.Q.value = 1.0;
+    presence.gain.value = 3.2;
+
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -24;
+    compressor.knee.value = 18;
+    compressor.ratio.value = 8;
+    compressor.attack.value = 0.005;
+    compressor.release.value = 0.18;
+
+    const makeup = ctx.createGain();
+    makeup.gain.value = 1.45;
+
+    const wetGain = ctx.createGain();
+    wetGain.gain.value = 0.0;
+
+    // Dual-branch topology: unity bypass vs dialogue+limiter, zero disconnect glitches
+    source.connect(bypassGain);
+    bypassGain.connect(ctx.destination);
+
+    source.connect(highpass);
+    highpass.connect(presence);
+    presence.connect(compressor);
+    compressor.connect(makeup);
+    makeup.connect(wetGain);
+    wetGain.connect(ctx.destination);
+
+    const graph = { ctx, source, bypassGain, wetGain, highpass, presence, compressor, makeup };
+    nightAudioGraphs.set(video, graph);
+    return graph;
+  } catch {
+    return null;
+  }
+}
+function resumeNightAudioIfNeeded(video = $('#video')) {
+  if (!video) return;
+  const graph = nightAudioGraphs.get(video);
+  if (graph?.ctx && graph.ctx.state === 'suspended' && typeof graph.ctx.resume === 'function') {
+    graph.ctx.resume().catch(() => {});
+  }
+}
+function applyNightModeAudio(video, enabled, announce = false) {
+  if (!video) {
+    updateNightModeUi();
+    return false;
+  }
+  const existing = nightAudioGraphs.get(video);
+  if (!enabled && !existing) {
+    updateNightModeUi();
+    if (announce) showPlayerOsd('Gece Modu: Kapalı');
+    return true;
+  }
+  const graph = existing || ensureNightAudioGraph(video);
+  if (!graph) {
+    if (enabled) {
+      saveNightMode(false);
+      updateNightModeUi();
+      if (announce) showPlayerOsd('Gece Modu bu kaynakta kullanılamıyor');
+    } else {
+      updateNightModeUi();
+    }
+    return false;
+  }
+  try {
+    if (graph.ctx.state === 'suspended' && typeof graph.ctx.resume === 'function') {
+      graph.ctx.resume().catch(() => {});
+    }
+    const now = Number(graph.ctx.currentTime) || 0;
+    const setGain = (param, target) => {
+      if (typeof param.setTargetAtTime === 'function') param.setTargetAtTime(target, now, 0.02);
+      else param.value = target;
+    };
+    // OFF switches cleanly to unity bypass (1.0 bypass, 0.0 wet) with zero mute/glitch
+    setGain(graph.bypassGain.gain, enabled ? 0.0 : 1.0);
+    setGain(graph.wetGain.gain, enabled ? 1.0 : 0.0);
+    updateNightModeUi();
+    if (announce) {
+      showPlayerOsd(enabled ? 'Gece Modu: Açık · Diyalog netleştirme' : 'Gece Modu: Kapalı');
+    }
+    return true;
+  } catch {
+    if (enabled) saveNightMode(false);
+    updateNightModeUi();
+    return false;
+  }
+}
+function toggleNightMode() {
+  const next = saveNightMode(!state.nightMode);
+  applyNightModeAudio($('#video'), next, true);
+}
+
+// --- Mac Medya Tuşları & Control Center (navigator.mediaSession) ---
+let lastMediaSessionPosAt = 0;
+function updateMediaSessionMetadata(player) {
+  if (typeof navigator === 'undefined' || !navigator.mediaSession) return;
+  try {
+    if (!player) {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = 'none';
+      return;
+    }
+    if (typeof MediaMetadata === 'function') {
+      const item = player.item || {};
+      const artist = item.seriesName || item.categoryName || 'Mavie';
+      const album = item.kind === 'episode' && item.season
+        ? `${item.season}. Sezon${item.episode ? ` · ${item.episode}. Bölüm` : ''}`
+        : (kindNames[item.kind] || 'Mavie');
+      const rawPoster = imageUrl(item.poster) || '/icon.svg';
+      let artwork = [];
+      try {
+        const base = typeof location !== 'undefined' && location.href && /^https?:/i.test(location.href) ? location.href : undefined;
+        const absUrl = base ? new URL(rawPoster, base).href : rawPoster;
+        artwork = [{ src: absUrl, sizes: '512x512', type: rawPoster.endsWith('.svg') ? 'image/svg+xml' : 'image/jpeg' }];
+      } catch {}
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: item.name || 'Mavie',
+        artist,
+        album,
+        artwork,
+      });
+    }
+  } catch {}
+}
+function updateMediaSessionState(player = state.player) {
+  if (typeof navigator === 'undefined' || !navigator.mediaSession) return;
+  try {
+    const video = $('#video');
+    navigator.mediaSession.playbackState = !player ? 'none' : (video?.paused || player.ended) ? 'paused' : 'playing';
+  } catch {}
+}
+function updateMediaSessionPosition(player = state.player, force = false) {
+  if (typeof navigator === 'undefined' || !navigator.mediaSession || typeof navigator.mediaSession.setPositionState !== 'function') return;
+  if (!player || player.item?.kind === 'live' || !(player.duration > 0) || !Number.isFinite(player.duration)) return;
+  const now = Date.now();
+  if (!force && now - lastMediaSessionPosAt < 900) return;
+  lastMediaSessionPosAt = now;
+  try {
+    const video = $('#video');
+    const pos = Math.max(0, Math.min(player.duration, actualPlaybackPosition(player, video)));
+    const rate = Math.max(0.25, Math.min(4, Number(video?.playbackRate) || Number(state.playbackRate) || 1));
+    navigator.mediaSession.setPositionState({ duration: player.duration, playbackRate: rate, position: pos });
+  } catch {}
+}
+function bindMediaSessionHandlers(togglePlayFn) {
+  if (typeof navigator === 'undefined' || !navigator.mediaSession || typeof navigator.mediaSession.setActionHandler !== 'function') return;
+  const ms = navigator.mediaSession;
+  const safeSet = (action, fn) => { try { ms.setActionHandler(action, fn); } catch {} };
+  safeSet('play', () => {
+    const p = state.player;
+    const video = $('#video');
+    if (!p || p.retrying) return;
+    if (p.ended) replayPlayer(p)?.catch(error => notify(error.message, true));
+    else if (p.ready && video?.paused) { p.restorePaused = false; playVideo(p); }
+    else if (typeof togglePlayFn === 'function') togglePlayFn();
+  });
+  safeSet('pause', () => {
+    const video = $('#video');
+    if (state.player?.ready && video && !video.paused) video.pause();
+  });
+  safeSet('seekbackward', details => skipPlayback(-(Number(details?.seekOffset) || 10)));
+  safeSet('seekforward', details => skipPlayback(Number(details?.seekOffset) || 10));
+  safeSet('seekto', details => {
+    const p = state.player;
+    if (!p || p.item?.kind === 'live' || !Number.isFinite(details?.seekTime)) return;
+    requestSeek(details.seekTime, !details.fastSeek);
+  });
+  safeSet('previoustrack', () => {
+    const p = state.player;
+    if (!p || p.item?.kind === 'live') return;
+    if (actualPlaybackPosition(p) > 5) {
+      requestSeek(0, true);
+      showPlayerOsd('Başa sarıldı');
+    } else {
+      replayPlayer(p)?.catch(error => notify(error.message, true));
+    }
+  });
+  safeSet('nexttrack', () => {
+    const p = state.player;
+    if (p?.nextEpisode) openNextEpisode(p).catch(error => notify(error.message, true));
+  });
 }
 function showPlayerOsd(text) {
   const el = $('#playerOsd');
@@ -273,6 +925,7 @@ function showPlayerOsd(text) {
   clearTimeout(state.osdTimer);
   state.osdTimer = setTimeout(() => { if ($('#playerOsd')) $('#playerOsd').hidden = true; }, 1400);
 }
+if (typeof window !== 'undefined') window.showPlayerOsd = showPlayerOsd;
 function setSleepTimer(minutes) {
   clearTimeout(state.sleepTimer);
   state.sleepTimer = null;
@@ -329,6 +982,7 @@ function showPlayerControls(player = state.player) {
     const focused = document.activeElement?.matches?.('.player-chrome :focus-visible');
     if (state.player === player && !$('#video').paused && !player.scrubbing && !player.ended && !focused &&
         $('#playerOverlay').hidden && playerPanels.every(([panel]) => $(panel).hidden)) {
+      hideSeekPreview();
       dialog.classList.add('controls-hidden');
     }
   }, 3200);
@@ -350,6 +1004,8 @@ function updateTransport(player = state.player) {
   $('#skipBack').hidden = $('#skipForward').hidden = player?.item.kind === 'live';
   $('#nextEpisodeShortcut').hidden = !player?.nextEpisode;
   if ($('#toggleEpisodesDrawer')) $('#toggleEpisodesDrawer').hidden = player?.item.kind !== 'episode';
+  if ($('#chaptersBtn')) $('#chaptersBtn').hidden = !(player?.chapters?.length > 0) || player?.item?.kind === 'live';
+  updateNightModeUi();
   if ($('#speedSelect') && 'playbackRate' in video) $('#speedSelect').value = String(state.playbackRate || 1);
   if ($('#pipButton')) $('#pipButton').hidden = typeof document === 'undefined' || !document.pictureInPictureEnabled || !!video.disablePictureInPicture || typeof video.requestPictureInPicture !== 'function';
 }
@@ -404,7 +1060,8 @@ function showEpisodeEnding(player) {
   tick();
 }
 function actualPlaybackPosition(player, video = $('#video')) {
-  return player.ready ? Math.max(0, Number(video.currentTime) || 0) + player.offset : player.start;
+  const baseOffset = Number.isFinite(player.actualOffset) ? player.actualOffset : player.offset;
+  return player.ready ? Math.max(0, Number(video.currentTime) || 0) + baseOffset : player.start;
 }
 function playerEnded(player) {
   if (!player.ready || player.ended || player.item.kind === 'live') return;
@@ -440,12 +1097,19 @@ function playbackFailed(player,message,error=null){
     player.retrying=true;
     player.fallbackUsed=nextMode==='transcode';
     const position=player.item.kind==='live'?0:actualPlaybackPosition(player);
-    playItem(player.id,nextMode,position,player.fallbackUsed,player.trackOptions,player.endRetries).catch(failure=>{if(state.player===player){player.retrying=false;playerError(failure.message);}});
+    const preservedTracks=window.MavieTracks?.options(player)||player.trackOptions;
+    playItem(player.id,nextMode,position,player.fallbackUsed,preservedTracks,player.endRetries).catch(failure=>{if(state.player===player){player.retrying=false;playerError(failure.message);}});
     return;
   }
   playerError(message,error?.code);
 }
 function playVideo(player){if(player.restorePaused){$('#video').pause();if(player.sessionId&&player.mode!=='direct')api(`/api/play/${encodeURIComponent(player.sessionId)}/pause`,{method:'POST',body:{paused:true}}).catch(()=>{});return;}$('#video').play().catch(error=>{if(state.player!==player||player.retrying||!player.mediaBound)return;if(error.name==='NotSupportedError')playbackFailed(player,'Video biçimi bu cihazda oynatılamadı.',error);else playerPausedMessage(player);});}
+function clearStartupWatchdog(player) {
+  if (player?.startupWatchdog) {
+    clearTimeout(player.startupWatchdog);
+    player.startupWatchdog = null;
+  }
+}
 async function playItem(id,mode,startOverride,fallbackUsed=false,trackOptions=null,endRetries=0){
   const generation=++state.playGeneration;
   clearTimeout(state.seekTimer);state.seekTimer=null;
@@ -454,16 +1118,19 @@ async function playItem(id,mode,startOverride,fallbackUsed=false,trackOptions=nu
   if(item.kind==='series'){openDetail(id);return;}
   if(!mode)mode=state.status?.ffmpeg&&item.kind!=='live'&&!['mp4','m4v','webm'].includes(String(item.extension||'').toLowerCase())?'remux':'direct';
   if(state.player){
-    if(state.player.id===id&&!trackOptions)trackOptions=window.MavieTracks?.options(state.player)||state.player.trackOptions;
-    await stopPlayer(false);
+    const sameItem=state.player.id===id;
+    if(sameItem&&!trackOptions)trackOptions=window.MavieTracks?.options(state.player)||state.player.trackOptions;
+    await stopPlayer(false,true,sameItem);
   }
   if(generation!==state.playGeneration)return;
   closeDialog('detailDialog');closeDialog('listDialog');
   const start=item.kind==='live'?0:startOverride!=null?Math.max(0,Number(startOverride)||0):item.progress?.completed?0:Number(item.progress?.position)||0;
-  const player={id,item,mode,start,offset:0,duration:0,sessionId:null,ready:false,recoveries:0,fallbackUsed,retrying:false,mediaBound:true,endRetries};
+  const player={id,item,mode,start,offset:0,actualOffset:NaN,duration:0,sessionId:null,ready:false,recoveries:0,stallAppendErrors:0,stallRecovered:false,startupWatchdog:null,lastCurrentTime:0,fallbackUsed,retrying:false,mediaBound:true,endRetries,videoInfo:null,subtitleCapabilities:null,chapters:[]};
   state.player=player;
   player.trackOptions=trackOptions;player.restorePaused=trackOptions?.paused===true;
   window.MavieTracks?.reset(player);
+  renderChapterMarkers(player);
+  updateMediaSessionMetadata(player);
   $('#playerTitle').textContent=item.name;
   $('#playerEyebrow').textContent=item.kind==='live'?'CANLI YAYIN':item.seriesName||'ŞİMDİ OYNATILIYOR';
   $('#playerOverlay').hidden=false;$('#playerOverlay').classList.remove('error');
@@ -475,15 +1142,20 @@ async function playItem(id,mode,startOverride,fallbackUsed=false,trackOptions=nu
   showPlayerControls(player);
   openDialog('playerDialog');
   try{
-    const result=await api('/api/play',{method:'POST',body:{id,mode,start,...(trackOptions||{}),clientId:state.playClient,generation}});
+    const result=await api('/api/play',{method:'POST',timeoutMs:45000,body:{id,mode,start,...(trackOptions||{}),quality:'max',capabilities:detectPlaybackCapabilities(),clientId:state.playClient,generation}});
     if(state.player!==player){if(result.sessionId)fetch(`/api/play/${encodeURIComponent(result.sessionId)}`,{method:'DELETE',keepalive:true}).catch(()=>{});return;}
     player.sessionId=result.sessionId;
-    window.MavieTracks?.ready(player,result);
     if(['direct','remux','transcode'].includes(result.mode))player.mode=result.mode;
-    window.MavieTracks?.render(player);
     player.offset=Number(result.startOffset)||0;
-    if(player.mode!=='direct')player.start=player.offset;
+    player.actualOffset=Number.isFinite(Number(result.actualStartOffset))?Number(result.actualStartOffset):player.offset;
+    player.videoInfo=result.videoInfo||null;
+    player.subtitleCapabilities=result.subtitleCapabilities||null;
+    player.chapters=normalizeChapters(result.chapters||result.tracks?.chapters);
+    if(player.mode!=='direct')player.start=player.actualOffset;
     player.duration=Number(result.duration)||Number(item.duration)||Number(item.progress?.duration)||0;
+    window.MavieTracks?.ready(player,result);
+    window.MavieTracks?.render(player);
+    renderChapterMarkers(player);
     if(result.nextEpisode?.kind==='episode'){
       player.nextEpisode=result.nextEpisode;
       remember([result.nextEpisode]);
@@ -491,27 +1163,91 @@ async function playItem(id,mode,startOverride,fallbackUsed=false,trackOptions=nu
     updateTransport(player);
     updatePlaybackMode(player);
     const video=$('#video');
+    if(state.nightMode)applyNightModeAudio(video,true,false);
     if(result.type==='hls'&&window.Hls?.isSupported()){
       const generatedVod=player.item.kind!=='live'&&player.mode!=='direct';
       // A file is produced progressively, but it must never follow the HLS live
-      // edge. Keep the requested beginning and retain useful seek history.
-      const hls=new Hls({enableWorker:true,lowLatencyMode:false,backBufferLength:120,maxBufferLength:60,maxMaxBufferLength:90,maxBufferSize:64*1024*1024,...(generatedVod?{startPosition:0,liveSyncDuration:Math.max(86400,player.duration+120),liveMaxLatencyDuration:Infinity,maxLiveSyncPlaybackRate:1}: {})});
+      // edge. Tuned for crisp 4K fMP4 streams with custom DOM subtitles.
+      const hls=new Hls({enableWorker:true,lowLatencyMode:false,renderTextTracksNatively:false,capLevelToPlayerSize:false,abrEwmaDefaultEstimate:15000000,backBufferLength:30,maxBufferLength:45,maxMaxBufferLength:60,maxBufferSize:180*1024*1024,...(generatedVod?{startPosition:0,liveSyncDuration:Math.max(86400,player.duration+120),liveMaxLatencyDuration:Infinity,maxLiveSyncPlaybackRate:1}: {})});
       state.hls=hls;
       window.MavieTracks?.bindHls(player,hls);
       hls.loadSource(result.url);hls.attachMedia(video);
-      hls.on(Hls.Events.MANIFEST_PARSED,()=>{if(state.player!==player||state.hls!==hls||player.retrying)return;player.ready=true;if(player.mode==='direct'&&start>0&&player.offset===0)video.currentTime=start;playVideo(player);});
+      hls.on(Hls.Events.MANIFEST_PARSED,()=>{
+        if(state.player!==player||state.hls!==hls||player.retrying)return;
+        player.ready=true;
+        if(player.mode==='direct'&&start>0&&player.offset===0)video.currentTime=start;
+        playVideo(player);
+        // Real HLS startup hang watchdog (never triggers on paused/ended/buffered playback)
+        if(Hls.Events.FRAG_BUFFERED&&!player.restorePaused&&player.item.kind!=='live'){
+          clearStartupWatchdog(player);
+          player.startupWatchdog=setTimeout(()=>{
+            player.startupWatchdog=null;
+            if(state.player!==player||state.hls!==hls||player.retrying||player.ended||video.paused)return;
+            const noBuf=!video.buffered||video.buffered.length===0;
+            if(noBuf&&video.readyState<2){
+              if(!player.stallRecovered){
+                player.stallRecovered=true;
+                try{hls.recoverMediaError();}catch{}
+                window.MavieSubtitles?.sync();
+                player.startupWatchdog=setTimeout(()=>{
+                  player.startupWatchdog=null;
+                  if(state.player!==player||state.hls!==hls||player.retrying||player.ended||video.paused)return;
+                  if((!video.buffered||video.buffered.length===0)&&video.readyState<2){
+                    playbackFailed(player,'Video akışı başlatılamadı; uyumlu dönüştürmeye geçiliyor.');
+                  }
+                },8000);
+              }else{
+                playbackFailed(player,'Video akışı başlatılamadı; uyumlu dönüştürmeye geçiliyor.');
+              }
+            }
+          },12000);
+        }
+      });
+      if(Hls.Events.FRAG_BUFFERED){
+        hls.on(Hls.Events.FRAG_BUFFERED,()=>{
+          if(state.player!==player||state.hls!==hls||player.retrying)return;
+          player.stallAppendErrors=0;
+          clearStartupWatchdog(player);
+          if(video.readyState>=2||(video.buffered&&video.buffered.length>0)){
+            hideBuffering();
+          }
+        });
+      }
       hls.on(Hls.Events.ERROR,(_event,data)=>{
-        if(state.player!==player||state.hls!==hls||player.retrying||!data.fatal)return;
-        if(player.mode!=='remux'&&data.type===Hls.ErrorTypes.MEDIA_ERROR&&player.recoveries<2){player.recoveries++;hls.recoverMediaError();return;}
+        if(state.player!==player||state.hls!==hls||player.retrying)return;
+        if(!data?.fatal){
+          const detail=String(data?.details||'');
+          if(['bufferAppendNoProgress','bufferSeekOverHole','fragParsingError','bufferAppendingError','bufferStalledError'].includes(detail)){
+            const noBuf=!video.buffered||video.buffered.length===0;
+            if(noBuf||video.readyState<3||detail==='bufferAppendNoProgress'){
+              player.stallAppendErrors=(player.stallAppendErrors||0)+1;
+              if(player.stallAppendErrors===3&&!player.stallRecovered){
+                player.stallRecovered=true;
+                try{hls.recoverMediaError();}catch{}
+                window.MavieSubtitles?.sync();
+                return;
+              }
+              if(player.stallAppendErrors>=5||(player.stallRecovered&&player.stallAppendErrors>=4&&noBuf)){
+                clearStartupWatchdog(player);
+                playbackFailed(player,'Video tamponu ilerlemedi; alternatif oynatma motoruna geçiliyor.');
+                return;
+              }
+            }
+          }
+          return;
+        }
+        clearStartupWatchdog(player);
+        if(player.mode!=='remux'&&data.type===Hls.ErrorTypes.MEDIA_ERROR&&player.recoveries<2){player.recoveries++;hls.recoverMediaError();window.MavieSubtitles?.sync();return;}
         playbackFailed(player,'Yayın oynatılamadı. Aşağıdaki alternatif oynatma seçeneklerinden birini deneyebilirsin.');
       });
     }else if(result.type==='hls'&&video.canPlayType('application/vnd.apple.mpegurl'))video.src=result.url;
     else if(result.type==='hls')throw new Error('Bu tarayıcı HLS yayınını desteklemiyor. Tarayıcını güncelleyip tekrar dene.');
     else video.src=result.url;
     updateSeekDisplay(player);
+    updateMediaSessionPosition(player,true);
     state.progressTimer=setInterval(()=>saveProgress(),10000);
     state.pingTimer=setInterval(()=>pingPlayback(),5000);
-  }catch(error){if(state.player===player&&['direct','remux','transcode'].includes(error.mode)){player.mode=error.mode;updatePlaybackMode(player);}playbackFailed(player,error.message,error);}
+  }catch(error){clearStartupWatchdog(player);if(state.player===player&&['direct','remux','transcode'].includes(error.mode)){player.mode=error.mode;updatePlaybackMode(player);}playbackFailed(player,error.message,error);}
 }
 async function interruptPlayback(message){
   const p=state.player;if(!p)return;
@@ -566,19 +1302,20 @@ async function pingPlayback(player=state.player){
 async function seekTo(position){
   const player=state.player;if(!player||player.item.kind==='live')return;
   const video=$('#video'),target=Math.max(0,Math.min(Number(position)||0,player.duration?Math.max(0,player.duration-.1):Infinity));
-  const relative=target-player.offset;
+  const baseOffset=Number.isFinite(player.actualOffset)?player.actualOffset:player.offset;
+  const relative=target-baseOffset;
   player.scrubbing=false;player.seekTarget=null;
   player.ended=false;player.endProgress=null;clearEpisodeEnding(player);
   if(player.localFile){
     if(player.ready&&!$('#playerOverlay').classList.contains('error')){
-      try{video.currentTime=target;hideBuffering();updateSeekDisplay(player);updateTransport(player);}catch{}
+      try{video.currentTime=target;hideBuffering();updateSeekDisplay(player);updateTransport(player);window.MavieSubtitles?.onSeeked(player);}catch{}
     }
     return;
   }
   const available=[...mediaRanges(video.buffered),...mediaRanges(video.seekable)];
   if(player.ready&&!$('#playerOverlay').classList.contains('error')&&(player.mode==='direct'||relative>=0&&available.some(([a,b])=>relative>=a&&relative<b-.15))){
     try {
-      video.currentTime=relative;hideBuffering();updateSeekDisplay(player);updateTransport(player);pingPlayback(player);saveProgress();return;
+      video.currentTime=relative;hideBuffering();updateSeekDisplay(player);updateTransport(player);window.MavieSubtitles?.onSeeked(player);pingPlayback(player);saveProgress();return;
     } catch {
       if(player.mode==='direct'&&!state.status?.ffmpeg)throw new Error('Bu yayın istenen konuma sarılamadı.');
     }
@@ -596,16 +1333,21 @@ function requestSeek(position,immediate=false){
   if(immediate)run();else state.seekTimer=setTimeout(run,220);
 }
 function skipPlayback(delta){const p=state.player;if(p)requestSeek(Math.max(0,Math.min(p.duration||Infinity,(p.seekTarget??actualPlaybackPosition(p))+delta)));}
-async function stopPlayer(close=true,persist=true){
+async function stopPlayer(close=true,persist=true,restartingSameItem=false){
   const player=state.player;
   if(close)state.playGeneration++;
   clearTimeout(state.seekTimer);state.seekTimer=null;
   clearTimeout(state.videoClickTimer);state.videoClickTimer=null;
   clearTimeout(player?.controlsTimer);
+  clearStartupWatchdog(player);
   clearEpisodeEnding(player);
   hideBuffering();
-  if(!player){if(close)closeDialog('playerDialog');return;}
+  if(close||!restartingSameItem)clearPreviewCache();
+  else hideSeekPreview();
+  if(!player){if(close){window.MavieSubtitles?.detach(true);updateMediaSessionMetadata(null);closeDialog('playerDialog');}return;}
   player.mediaBound=false;
+  if(restartingSameItem&&!close)window.MavieSubtitles?.onRestarting(player);
+  else window.MavieSubtitles?.detach(true);
   const progress=persist&&!player.localFile?(player.endProgress||saveProgress(true)):null;
   clearInterval(state.progressTimer);clearInterval(state.pingTimer);state.progressTimer=null;state.pingTimer=null;state.player=null;
   if(state.hls){state.hls.destroy();state.hls=null;}
@@ -618,6 +1360,7 @@ async function stopPlayer(close=true,persist=true){
     if(progress)progress.finally(release);else release();
   }
   if(close){
+    updateMediaSessionMetadata(null);
     if(playerFullscreenElement())exitPlayerFullscreen().catch(()=>{});
     closeDialog('playerDialog');if(state.route==='home')render();
   }
@@ -639,7 +1382,7 @@ function bindPlayer(){
     const p=currentPlayer();
     if(p&&'playbackRate'in video&&state.playbackRate&&state.playbackRate!==1)video.playbackRate=state.playbackRate;
     if(p?.mode==='direct'&&p.item.kind!=='live'&&Number.isFinite(video.duration)&&video.duration>0){
-      p.duration=video.duration;updateSeekDisplay(p);
+      p.duration=video.duration;updateSeekDisplay(p);renderChapterMarkers(p);updateMediaSessionPosition(p,true);
     }
   };
   const togglePlay=()=>{
@@ -664,18 +1407,21 @@ function bindPlayer(){
     showPlayerControls();
   };
   video.addEventListener('durationchange',readDuration);
-  video.addEventListener('loadedmetadata',()=>{const p=currentPlayer();if(!p)return;p.ready=true;readDuration();if(!p.positioned){p.positioned=true;try{if(p.mode==='direct'&&p.start>0&&p.offset===0)video.currentTime=Math.min(p.start, p.duration?Math.max(0,p.duration-.1):Infinity);else if(p.mode!=='direct'&&p.item.kind!=='live')video.currentTime=0;}catch{}}updateSeekDisplay(p);updateTransport(p);playVideo(p);});
-  video.addEventListener('playing',()=>{const p=currentPlayer();if(!p)return;p.ready=true;$('#playerOverlay').classList.remove('error');hideBuffering();$('#playerHint').textContent=playbackHint(p.mode);updateSeekDisplay(p);updateTransport(p);showPlayerControls(p);});
+  video.addEventListener('loadedmetadata',()=>{const p=currentPlayer();if(!p)return;p.ready=true;readDuration();if(!p.positioned){p.positioned=true;try{if(p.mode==='direct'&&p.start>0&&p.offset===0)video.currentTime=Math.min(p.start, p.duration?Math.max(0,p.duration-.1):Infinity);else if(p.mode!=='direct'&&p.item.kind!=='live')video.currentTime=0;}catch{}}updateQualityUi(p);updateSeekDisplay(p);renderChapterMarkers(p);updateTransport(p);updateMediaSessionPosition(p,true);playVideo(p);});
+  video.addEventListener('resize',()=>{const p=currentPlayer();if(p)updateQualityUi(p);});
+  video.addEventListener('playing',()=>{const p=currentPlayer();if(!p)return;p.ready=true;p.stallAppendErrors=0;clearStartupWatchdog(p);resumeNightAudioIfNeeded(video);$('#playerOverlay').classList.remove('error');hideBuffering();$('#playerHint').textContent=playbackHint(p.mode);updateQualityUi(p);updateSeekDisplay(p);updateTransport(p);updateMediaSessionState(p);updateMediaSessionPosition(p,true);showPlayerControls(p);});
   video.addEventListener('waiting',()=>{const p=currentPlayer();if(!p||!p.ready||video.currentTime<=0)return;clearTimeout(state.waitingTimer);state.waitingTimer=setTimeout(()=>{if(state.player!==p||video.paused||video.readyState>=3)return;$('#playerOverlay').hidden=false;$('#playerOverlay').classList.remove('error');$('#playerOverlay').classList.add('buffering');$('#playerMessage').textContent='Yayın yükleniyor…';},450);});
-  video.addEventListener('canplay',()=>{if(currentPlayer())hideBuffering();});
-  video.addEventListener('error',()=>{const p=currentPlayer();if(p&&video.error)playbackFailed(p,'Video ya da ses biçimi tarayıcıyla uyumlu olmayabilir. Aşağıdaki alternatif oynatma seçeneklerinden birini dene.');});
-  video.addEventListener('pause',()=>{const p=currentPlayer();if(!p)return;saveProgress();updateTransport(p);showPlayerControls(p);if(p.sessionId&&p.mode!=='direct')api(`/api/play/${encodeURIComponent(p.sessionId)}/pause`,{method:'POST',body:{paused:true}}).catch(()=>{});});
-  video.addEventListener('play',()=>{const p=currentPlayer();if(!p)return;p.restorePaused=false;updateTransport(p);if(p.sessionId&&p.mode!=='direct')api(`/api/play/${encodeURIComponent(p.sessionId)}/pause`,{method:'POST',body:{paused:false}}).catch(()=>{});});
-  video.addEventListener('ended',()=>{const p=currentPlayer();if(p)playerEnded(p);});
+  video.addEventListener('canplay',()=>{const p=currentPlayer();if(p){clearStartupWatchdog(p);hideBuffering();}});
+  video.addEventListener('canplaythrough',()=>{const p=currentPlayer();if(p){clearStartupWatchdog(p);hideBuffering();}});
+  video.addEventListener('error',()=>{const p=currentPlayer();if(p&&video.error){clearStartupWatchdog(p);playbackFailed(p,'Video ya da ses biçimi tarayıcıyla uyumlu olmayabilir. Aşağıdaki alternatif oynatma seçeneklerinden birini dene.');}});
+  video.addEventListener('pause',()=>{const p=currentPlayer();if(!p)return;clearStartupWatchdog(p);saveProgress();updateTransport(p);updateMediaSessionState(p);updateMediaSessionPosition(p,true);showPlayerControls(p);if(p.sessionId&&p.mode!=='direct')api(`/api/play/${encodeURIComponent(p.sessionId)}/pause`,{method:'POST',body:{paused:true}}).catch(()=>{});});
+  video.addEventListener('play',()=>{const p=currentPlayer();if(!p)return;p.restorePaused=false;resumeNightAudioIfNeeded(video);updateTransport(p);updateMediaSessionState(p);if(p.sessionId&&p.mode!=='direct')api(`/api/play/${encodeURIComponent(p.sessionId)}/pause`,{method:'POST',body:{paused:false}}).catch(()=>{});});
+  video.addEventListener('ended',()=>{const p=currentPlayer();if(p){clearStartupWatchdog(p);updateMediaSessionState(p);playerEnded(p);}});
+  video.addEventListener('ratechange',()=>{const p=currentPlayer();if(p)updateMediaSessionPosition(p,true);});
   video.addEventListener('volumechange',()=>updateTransport());
-  video.addEventListener('timeupdate',()=>{if(currentPlayer())updateSeekDisplay();});
+  video.addEventListener('timeupdate',()=>{const p=currentPlayer();if(p){const ct=Number(video.currentTime)||0;if(ct>p.lastCurrentTime+0.05){p.stallAppendErrors=0;clearStartupWatchdog(p);}p.lastCurrentTime=ct;updateSeekDisplay(p);updateMediaSessionPosition(p,false);}});
   video.addEventListener('progress',()=>{if(currentPlayer())updateSeekDisplay();});
-  video.addEventListener('seeked',()=>{if(currentPlayer()){updateSeekDisplay();pingPlayback();}});
+  video.addEventListener('seeked',()=>{const p=currentPlayer();if(p){updateSeekDisplay(p);window.MavieSubtitles?.onSeeked(p);updateMediaSessionPosition(p,true);pingPlayback();}});
   $('#closePlayer').addEventListener('click',()=>stopPlayer());
   dialog.addEventListener('cancel',event=>{
     event.preventDefault();
@@ -698,17 +1444,37 @@ function bindPlayer(){
       showPlayerControls();
     }
   });
-  $('#seekRange').addEventListener('input',()=>{if(state.player){state.player.scrubbing=true;clearEpisodeEnding(state.player);updateSeekDisplay(state.player);showPlayerControls();}});
-  $('#seekRange').addEventListener('change',e=>requestSeek(Number(e.target.value),true));
+  const seekRange=$('#seekRange');
+  seekRange.addEventListener('input',()=>{
+    const p=state.player;
+    if(p){
+      p.scrubbing=true;clearEpisodeEnding(p);updateSeekDisplay(p);showPlayerControls();
+      const val=Number(seekRange.value)||0;
+      if(p.duration>0)showSeekPreview(p,val,val/p.duration);
+    }
+  });
+  seekRange.addEventListener('change',e=>{hideSeekPreview();requestSeek(Number(e.target.value),true);});
+  seekRange.addEventListener('pointermove',e=>{if(state.player)updateSeekPreviewFromClientX(e.clientX,state.player);});
+  seekRange.addEventListener('mousemove',e=>{if(state.player)updateSeekPreviewFromClientX(e.clientX,state.player);});
+  seekRange.addEventListener('pointerleave',()=>hideSeekPreview());
+  seekRange.addEventListener('mouseleave',()=>hideSeekPreview());
+  seekRange.addEventListener('touchstart',e=>{const t=e.touches?.[0];if(t&&state.player)updateSeekPreviewFromClientX(t.clientX,state.player);},{passive:true});
+  seekRange.addEventListener('touchmove',e=>{const t=e.touches?.[0];if(t&&state.player)updateSeekPreviewFromClientX(t.clientX,state.player);},{passive:true});
+  seekRange.addEventListener('touchend',()=>hideSeekPreview());
+  seekRange.addEventListener('touchcancel',()=>hideSeekPreview());
   $('#skipBack')?.addEventListener('click',()=>skipPlayback(-10));
   $('#skipForward')?.addEventListener('click',()=>skipPlayback(10));
   for(const [panel,trigger] of playerPanels)$(trigger)?.addEventListener('click',()=>{
     const opening=$(panel).hidden;
     setPlayerPanel(opening?panel:'');
     if(opening&&panel==='#episodeDrawerPanel'&&state.player)populateEpisodeDrawer(state.player);
+    if(opening&&panel==='#chaptersPanel'&&state.player)populateChaptersPanel(state.player);
     showPlayerControls();
   });
   setPlayerPanel();
+  $('#nightModeBtn')?.addEventListener('click',()=>{toggleNightMode();showPlayerControls();});
+  updateNightModeUi();
+  bindMediaSessionHandlers(togglePlay);
   $('#speedSelect')?.addEventListener('change',e=>{
     const rate=Math.max(0.5,Math.min(2,Number(e.target.value)||1));
     state.playbackRate=rate;
@@ -718,11 +1484,13 @@ function bindPlayer(){
   $('#fitButton')?.addEventListener('click',()=>{
     state.videoCover=!state.videoCover;
     video.classList?.toggle('video-cover',state.videoCover);
+    window.MavieSubtitles?.sync();
     showPlayerOsd(state.videoCover?'Ekran: Doldur':'Ekran: Sığdır');
   });
   $('#subtitleScaleSelect')?.addEventListener('change',e=>{
     const scale=e.target.value||'1';
     $('#playerSurface')?.style?.setProperty?.('--cue-scale',scale);
+    window.MavieSubtitles?.setPreference('scale',scale);
     showPlayerOsd(`Altyazı boyutu: ${e.target.selectedOptions?.[0]?.textContent||scale}`);
   });
   $('#pipButton')?.addEventListener('click',async()=>{
@@ -769,6 +1537,14 @@ function bindPlayer(){
       showPlayerOsd(`Hız: ${next}x`);
     }else if(key==='f'){
       event.preventDefault();fullscreen();
+    }else if(key==='c'){
+      event.preventDefault();window.MavieSubtitles?.toggleSubtitle(state.player);
+    }else if(key==='v'){
+      event.preventDefault();window.MavieSubtitles?.cycleSubtitle(state.player);
+    }else if(key==='g'){
+      event.preventDefault();window.MavieSubtitles?.nudgeOffset(-0.25);
+    }else if(key==='h'){
+      event.preventDefault();window.MavieSubtitles?.nudgeOffset(0.25);
     }else return;
     showPlayerControls();
   });
@@ -777,6 +1553,7 @@ function bindPlayer(){
   $('#fullscreenButton').addEventListener('click',fullscreen);
   const updateFullscreen=()=>{
     playbackButton($('#fullscreenButton'),playerFullscreenElement()?'Tam ekrandan çık':'Tam ekran');
+    window.MavieSubtitles?.sync();
     showPlayerControls();
   };
   document.addEventListener('fullscreenchange',updateFullscreen);
@@ -910,8 +1687,11 @@ async function playLocalFile(file){
   if(!file||typeof URL==='undefined'||!URL.createObjectURL)return;
   if(state.player)await stopPlayer(false);
   const url=URL.createObjectURL(file);
-  const player={id:'local:'+file.name,item:{id:'local',name:file.name.replace(/\.[^.]+$/,''),kind:'vod'},mode:'direct',start:0,offset:0,duration:0,sessionId:null,ready:true,mediaBound:true,localFile:true,blobUrl:url};
+  const player={id:'local:'+file.name,item:{id:'local',name:file.name.replace(/\.[^.]+$/,''),kind:'vod'},mode:'direct',start:0,offset:0,actualOffset:0,duration:0,sessionId:null,ready:true,mediaBound:true,localFile:true,blobUrl:url,videoInfo:null,chapters:[],subtitleCapabilities:{mode:'cues',decoupled:true,uploadSupported:false}};
   state.player=player;
+  window.MavieTracks?.reset(player);
+  renderChapterMarkers(player);
+  updateMediaSessionMetadata(player);
   $('#playerTitle').textContent=player.item.name;
   $('#playerEyebrow').textContent='YEREL DOSYA';
   $('#playerOverlay').hidden=true;$('#playerOverlay').classList.remove('error');
@@ -922,8 +1702,9 @@ async function playLocalFile(file){
   showPlayerControls(player);
   openDialog('playerDialog');
   const video=$('#video');
+  if(state.nightMode)applyNightModeAudio(video,true,false);
   video.src=url;
-  video.onloadedmetadata=()=>{if(state.player===player&&Number.isFinite(video.duration)){player.duration=video.duration;updateSeekDisplay(player);}};
+  video.onloadedmetadata=()=>{if(state.player===player&&Number.isFinite(video.duration)){player.duration=video.duration;updateSeekDisplay(player);updateMediaSessionPosition(player,true);}};
   video.play().catch(err=>{if(state.player===player&&player.mediaBound&&err?.name==='NotSupportedError')playbackFailed(player,'Yerel dosya tarayıcıda oynatılamadı.',err);});
 }
 async function pickSurprise(){
@@ -934,53 +1715,176 @@ async function pickSurprise(){
   if(res.item.kind==='series')return openDetail(res.item.id);
   return playItem(res.item.id);
 }
-async function openProfilesDialog(){
+const PROFILE_PICKED_KEY='mavie:profile-picked:v1';
+const AGE_TIERS=[
+  {value:18,label:'Genel (18+)',desc:'Tüm içerikler açık'},
+  {value:16,label:'16+',desc:'+18 yetişkin içerikler gizlenir'},
+  {value:13,label:'13+',desc:'+18, +16 ve korku gizlenir'},
+  {value:7,label:'Çocuk (7+)',desc:'Yalnızca aile ve çocuk içerikleri'},
+];
+function ageBadgeHtml(p){
+  const age=Number(p.ageLimit||(p.isKids?7:18));
+  if(age<=7)return '<span class="profile-age-badge age-7 profile-badge-kid">7+ Çocuk</span>';
+  if(age<=13)return '<span class="profile-age-badge age-13">13+</span>';
+  if(age<=16)return '<span class="profile-age-badge age-16">16+</span>';
+  return '<span class="profile-age-badge age-18">18+</span>';
+}
+let profileGateManageMode=false;
+let profileGateShowCreate=false;
+let profileGateEditId='';
+async function openProfilesDialog(opts={}){
+  const isGate=Boolean(opts.gate);
+  const gateEl=$('#profileGate');
   const data=await api('/api/profiles');
   const profiles=data.profiles||[];
-  const colors=['#7C3AED','#06B6D4','#34C759','#5E5CE6','#0A84FF','#BF5AF2'];
-  $('#listContent').innerHTML=`<h2>Profiller</h2><p>Her profilin kendi favorileri, listeleri ve kaldığı yeri ayrı saklanır.</p>
-    <div class="profile-grid">${profiles.map(p=>`<button type="button" class="profile-tile ${p.active?'active':''}" data-pick-profile="${esc(p.id)}" data-has-pin="${p.hasPin?'1':'0'}">
-      <div class="profile-tile-avatar" style="background:${esc(p.avatarColor)}">${esc((p.name||'P').charAt(0).toUpperCase())}</div>
-      <strong>${esc(p.name)}</strong>
-      ${p.isKids?'<span class="profile-badge-kid">Çocuk Modu</span>':''}
-      ${p.hasPin?`<span class="profile-pin-tag">${icon('shield')} PIN Korumalı</span>`:''}
-      ${p.id!=='default'?`<span class="profile-delete-btn" data-del-profile="${esc(p.id)}" title="Profili sil" aria-label="Profili sil">${icon('close')}</span>`:''}
-    </button>`).join('')}</div>
-    <div id="pinPromptBox" class="field" hidden><label for="switchPinInput">Profil PIN kodu</label><div style="display:flex;gap:8px"><input id="switchPinInput" type="password" inputmode="numeric" maxlength="8" placeholder="PIN"><button type="button" class="button" id="confirmPinBtn">Geç</button></div><div id="profileError" class="inline-error" role="alert"></div></div>
-    <form id="createProfileForm" class="profile-form">
+  const colors=['#7C3AED','#06B6D4','#34C759','#5E5CE6','#0A84FF','#E11D48','#F59E0B'];
+  const editTarget=profiles.find(p=>p.id===profileGateEditId)||null;
+  const formVisible=profileGateShowCreate||!isGate;
+  const ageOptions=sel=>AGE_TIERS.map(t=>`<option value="${t.value}" ${Number(sel)===t.value?'selected':''}>${esc(t.label)} — ${esc(t.desc)}</option>`).join('');
+  gateEl.innerHTML=`<div class="profile-gate-inner">
+    <div class="profile-gate-brand"><img src="/mavie-mark.svg" alt="Mavie"><span>mavie<span class="dot">.</span></span></div>
+    <h1 class="profile-gate-title">${profileGateManageMode?'Profilleri Yönet':'Kim izliyor?'}</h1>
+    <p class="profile-gate-sub">${profileGateManageMode?'Düzenlemek istediğin profile tıkla — şifre (PIN) ve yaş sınırlaması belirleyebilirsin.':'Profilini seç; izleme geçmişin, favorilerin ve yaş sınırların sana özel saklanır.'}</p>
+    <div class="profile-gate-grid">
+      ${profiles.map(p=>{
+        const age=Number(p.ageLimit||(p.isKids?7:18));
+        return `<button type="button" class="profile-gate-card profile-tile ${p.active?'active':''} ${profileGateManageMode?'is-managing':''}" data-pick-profile="${esc(p.id)}" data-has-pin="${p.hasPin?'1':'0'}" data-age-limit="${age}">
+          <div class="profile-gate-avatar" style="background:linear-gradient(145deg,${esc(p.avatarColor)},#1e1b4b)">
+            <span>${esc((p.name||'P').charAt(0).toUpperCase())}</span>
+            ${profileGateManageMode?'<span class="profile-gate-edit-overlay">Düzenle</span>':''}
+          </div>
+          <strong class="profile-gate-name">${esc(p.name)}</strong>
+          <div class="profile-gate-badges">
+            ${ageBadgeHtml(p)}
+            ${p.hasPin?`<span class="profile-pin-tag">${icon('shield')} PIN</span>`:''}
+          </div>
+          ${p.id!=='default'&&profileGateManageMode?`<span class="profile-delete-btn" data-del-profile="${esc(p.id)}" title="Profili sil" aria-label="Profili sil">${icon('close')}</span>`:''}
+        </button>`;
+      }).join('')}
+      <button type="button" id="toggleCreateProfileBtn" class="profile-gate-card profile-gate-add" aria-label="Yeni Profil Ekle">
+        <div class="profile-gate-avatar">+</div>
+        <strong class="profile-gate-name">Profil Ekle</strong>
+      </button>
+    </div>
+
+    <div id="pinPromptBox" class="profile-gate-panel" hidden>
+      <strong id="pinPromptTitle">Profil PIN kodu</strong>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input id="switchPinInput" type="password" inputmode="numeric" maxlength="8" placeholder="4-8 haneli PIN" style="flex:1">
+        <button type="button" class="button" id="confirmPinBtn">Giriş Yap</button>
+        <button type="button" class="button secondary" id="cancelPinBtn">Vazgeç</button>
+      </div>
+      <div id="profileError" class="inline-error" role="alert"></div>
+    </div>
+
+    ${editTarget?`<form id="editProfileForm" class="profile-gate-panel">
+      <strong>Profili Düzenle · ${esc(editTarget.name)}</strong>
+      <div class="field-row">
+        <div class="field"><label for="editProfileName">Profil adı</label><input id="editProfileName" maxlength="40" value="${esc(editTarget.name)}" required></div>
+        <div class="field"><label for="editProfileAge">Yaş sınırlaması</label><select id="editProfileAge">${ageOptions(editTarget.ageLimit||(editTarget.isKids?7:18))}</select></div>
+      </div>
+      ${editTarget.hasPin?`<div class="field"><label for="editCurrentPin">Mevcut PIN (değişiklik için gerekli)</label><input id="editCurrentPin" type="password" inputmode="numeric" maxlength="8" placeholder="Mevcut PIN" required></div>`:''}
+      <div class="field-row">
+        <div class="field"><label for="editNewPin">${editTarget.hasPin?'Yeni PIN (boş = değişmez)':'PIN koy (4-8 rakam, isteğe bağlı)'}</label><input id="editNewPin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" placeholder="Boş bırakılabilir"></div>
+        <div class="field"><label for="editProfileColor">Renk</label><select id="editProfileColor">${colors.map(col=>`<option value="${col}" ${editTarget.avatarColor===col?'selected':''}>${col}</option>`).join('')}</select></div>
+      </div>
+      ${editTarget.hasPin?`<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="editClearPin"> Bu profilin PIN kilidini kaldır</label>`:''}
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="submit" class="button">Kaydet</button>
+        <button type="button" class="button secondary" id="cancelEditProfileBtn">Vazgeç</button>
+        ${editTarget.id!=='default'?`<button type="button" class="button secondary" id="deleteEditProfileBtn" style="margin-left:auto;color:#fca5a5">Profili Sil</button>`:''}
+      </div>
+      <div id="editProfileError" class="inline-error" role="alert"></div>
+    </form>`:''}
+
+    <form id="createProfileForm" class="profile-gate-panel" ${formVisible?'':'hidden'}>
       <strong>Yeni Profil Ekle</strong>
       <div class="field-row">
         <div class="field"><label for="newProfileName">Profil adı</label><input id="newProfileName" maxlength="40" placeholder="Örneğin: Çocuklar" required></div>
-        <div class="field"><label for="newProfilePin">PIN (isteğe bağlı, 4-8 rakam)</label><input id="newProfilePin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" placeholder="Boş bırakılabilir"></div>
+        <div class="field"><label for="newProfilePin">PIN (isteğe bağlı, 4-8 rakam)</label><input id="newProfilePin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" placeholder="Boş bırakılabilir"></div>
       </div>
-      <div class="field-row" style="align-items:center">
-        <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="newProfileKids"> Çocuk Profili (+18 / Korku gizlenir)</label>
-        <select id="newProfileColor" aria-label="Profil rengi">${colors.map(col=>`<option value="${col}">${col}</option>`).join('')}</select>
+      <div class="field-row">
+        <div class="field"><label for="newProfileAge">Yaş sınırlaması</label><select id="newProfileAge">${ageOptions(18)}</select></div>
+        <div class="field"><label for="newProfileColor">Profil rengi</label><select id="newProfileColor" aria-label="Profil rengi">${colors.map(col=>`<option value="${col}">${col}</option>`).join('')}</select></div>
       </div>
-      <button type="submit" class="button">${icon('plus')}Profil Oluştur</button>
+      <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="newProfileKids"> Çocuk Profili (7+ · +18, korku ve gerilim gizlenir)</label>
+      <div style="display:flex;gap:8px">
+        <button type="submit" class="button">${icon('plus')}Profil Oluştur</button>
+        ${isGate?'<button type="button" class="button secondary" id="hideCreateProfileBtn">Vazgeç</button>':''}
+      </div>
       <div id="createProfileError" class="inline-error" role="alert"></div>
-    </form>`;
-  openDialog('listDialog');
+    </form>
+
+    <div class="profile-gate-actions">
+      <button type="button" class="button secondary" id="toggleManageProfilesBtn">${profileGateManageMode?'Bitti':'Profilleri Yönet'}</button>
+      ${!isGate?'<button type="button" class="button secondary" id="closeProfileGateBtn">Kapat</button>':''}
+    </div>
+  </div>`;
+  gateEl.hidden=false;
+
   let pendingPinProfile='';
+  const closeGate=()=>{
+    profileGateManageMode=false;
+    profileGateShowCreate=false;
+    profileGateEditId='';
+    gateEl.hidden=true;
+    try{sessionStorage.setItem(PROFILE_PICKED_KEY,'1');}catch{}
+  };
   const doSwitch=async(id,pin='')=>{
     const res=await api('/api/profiles/switch',{method:'POST',body:{id,pin}});
     state.status=await api('/api/status');
-    closeDialog('listDialog');
+    closeGate();
+    updateShell();
     notify(`${res.profile?.name||'Profil'} aktif edildi.`);
     render();
   };
-  $('#listContent').querySelectorAll('[data-del-profile]').forEach(el=>el.addEventListener('click',async e=>{
+  $('#newProfileKids')?.addEventListener('change',e=>{
+    const ageSel=$('#newProfileAge');
+    if(ageSel&&e.target.checked)ageSel.value='7';
+    else if(ageSel&&!e.target.checked&&ageSel.value==='7')ageSel.value='18';
+  });
+  $('#newProfileAge')?.addEventListener('change',e=>{
+    const kidsCb=$('#newProfileKids');
+    if(kidsCb)kidsCb.checked=Number(e.target.value)<=7;
+  });
+  $('#toggleManageProfilesBtn')?.addEventListener('click',()=>{
+    profileGateManageMode=!profileGateManageMode;
+    profileGateEditId='';
+    openProfilesDialog(opts);
+  });
+  $('#toggleCreateProfileBtn')?.addEventListener('click',()=>{
+    profileGateEditId='';
+    profileGateShowCreate=true;
+    const f=$('#createProfileForm');
+    if(f){f.hidden=false;$('#newProfileName')?.focus();}
+  });
+  $('#hideCreateProfileBtn')?.addEventListener('click',()=>{
+    profileGateShowCreate=false;
+    const f=$('#createProfileForm');
+    if(f)f.hidden=true;
+  });
+  $('#closeProfileGateBtn')?.addEventListener('click',closeGate);
+  gateEl.querySelectorAll('[data-del-profile]').forEach(el=>el.addEventListener('click',async e=>{
     e.stopPropagation();
     const id=el.dataset.delProfile;
     try{
       await api(`/api/profiles/${encodeURIComponent(id)}`,{method:'DELETE'});
-      openProfilesDialog();
+      if(profileGateEditId===id)profileGateEditId='';
+      openProfilesDialog(opts);
     }catch(err){notify(err.message,true);}
   }));
-  $('#listContent').querySelectorAll('[data-pick-profile]').forEach(btn=>btn.addEventListener('click',async()=>{
+  gateEl.querySelectorAll('[data-pick-profile]').forEach(btn=>btn.addEventListener('click',async()=>{
     const id=btn.dataset.pickProfile;
+    if(profileGateManageMode){
+      profileGateEditId=id;
+      profileGateShowCreate=false;
+      openProfilesDialog(opts);
+      return;
+    }
     if(btn.dataset.hasPin==='1'){
       pendingPinProfile=id;
+      const pName=btn.querySelector('.profile-gate-name')?.textContent||'Profil';
+      $('#pinPromptTitle').textContent=`${pName} · PIN doğrulaması`;
       $('#pinPromptBox').hidden=false;
       $('#profileError').textContent='';
       $('#switchPinInput').value='';
@@ -989,22 +1893,72 @@ async function openProfilesDialog(){
     }
     try{await doSwitch(id,'');}catch(err){notify(err.message,true);}
   }));
-  $('#confirmPinBtn')?.addEventListener('click',async()=>{
+  $('#cancelPinBtn')?.addEventListener('click',()=>{$('#pinPromptBox').hidden=true;pendingPinProfile='';});
+  const submitPin=async()=>{
     try{await doSwitch(pendingPinProfile,$('#switchPinInput').value);}catch(err){$('#profileError').textContent=err.message;}
+  };
+  $('#confirmPinBtn')?.addEventListener('click',submitPin);
+  $('#switchPinInput')?.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();submitPin();}});
+  $('#cancelEditProfileBtn')?.addEventListener('click',()=>{profileGateEditId='';openProfilesDialog(opts);});
+  $('#deleteEditProfileBtn')?.addEventListener('click',async()=>{
+    if(!editTarget)return;
+    try{
+      await api(`/api/profiles/${encodeURIComponent(editTarget.id)}`,{method:'DELETE'});
+      profileGateEditId='';
+      openProfilesDialog(opts);
+    }catch(err){$('#editProfileError').textContent=err.message;}
+  });
+  $('#editProfileForm')?.addEventListener('submit',async e=>{
+    e.preventDefault();
+    if(!editTarget)return;
+    $('#editProfileError').textContent='';
+    const ageVal=Number($('#editProfileAge')?.value||18);
+    try{
+      await api(`/api/profiles/${encodeURIComponent(editTarget.id)}`,{method:'PATCH',body:{
+        name:$('#editProfileName').value.trim(),
+        ageLimit:ageVal,
+        isKids:ageVal<=7,
+        avatarColor:$('#editProfileColor').value,
+        currentPin:$('#editCurrentPin')?.value?.trim()||'',
+        pin:$('#editNewPin')?.value?.trim()||'',
+        clearPin:Boolean($('#editClearPin')?.checked),
+      }});
+      state.status=await api('/api/status');
+      updateShell();
+      profileGateEditId='';
+      notify('Profil güncellendi.');
+      openProfilesDialog(opts);
+    }catch(err){$('#editProfileError').textContent=err.message;}
   });
   $('#createProfileForm')?.addEventListener('submit',async e=>{
     e.preventDefault();
     $('#createProfileError').textContent='';
+    const kidsChecked=Boolean($('#newProfileKids')?.checked);
+    const ageVal=kidsChecked?7:Number($('#newProfileAge')?.value||18);
     try{
       await api('/api/profiles',{method:'POST',body:{
         name:$('#newProfileName').value.trim(),
         pin:$('#newProfilePin').value.trim(),
-        isKids:$('#newProfileKids').checked,
+        isKids:kidsChecked||ageVal<=7,
+        ageLimit:ageVal,
         avatarColor:$('#newProfileColor').value,
       }});
-      openProfilesDialog();
+      profileGateShowCreate=false;
+      openProfilesDialog(opts);
     }catch(err){$('#createProfileError').textContent=err.message;}
   });
+}
+function maybeShowStartupProfileGate(){
+  if(!state.status?.configured||!state.status?.authorized)return;
+  try{if(sessionStorage.getItem(PROFILE_PICKED_KEY)==='1')return;}catch{}
+  const gateEl=$('#profileGate');
+  if(gateEl&&!gateEl.hidden)return;
+  const launchEl=$('#mavieLaunch');
+  if(launchEl&&!launchEl.hidden){
+    window.addEventListener('mavie:intro-done',()=>{maybeShowStartupProfileGate();},{once:true});
+    return;
+  }
+  openProfilesDialog({gate:true}).catch(()=>{});
 }
 const actions={reload:async()=>{state.status=await api('/api/status');render();},surprise:()=>pickSurprise(),'open-local-file':()=>$('#localFilePicker')?.click(),'open-profiles':()=>openProfilesDialog(),demo:async()=>{await api('/api/demo',{method:'POST',body:{}});state.status=await api('/api/status');notify('Açık Sinema demo kütüphanesi hazır.');routeTo('home');if(state.route==='home')render();},sync:()=>syncCatalog(),detail:el=>{closeDialog('listDialog');return openDetail(el.dataset.id);},play:el=>playItem(el.dataset.id),favorite:el=>toggleFavorite(el.dataset.id),'item-menu':el=>itemMenu(el.dataset.id),'add-list':el=>addToListDialog(el.dataset.id),'create-list':el=>listNameDialog('',el.dataset.item||''),'rename-list':el=>listNameDialog(el.dataset.list),'open-list':el=>routeTo('playlists/'+encodeURIComponent(el.dataset.list)),'select-list':async el=>{await api(`/api/playlists/${encodeURIComponent(el.dataset.list)}`,{method:'PATCH',body:{itemId:el.dataset.id}});closeDialog('listDialog');notify('İçerik listene eklendi.');if(state.route.startsWith('playlists'))render();},'remove-from-list':async el=>{await api(`/api/playlists/${encodeURIComponent(el.dataset.list)}`,{method:'PATCH',body:{removeItemId:el.dataset.id}});notify('İçerik listeden kaldırıldı.');render();},'delete-list':el=>confirmDialog('Listeyi sil?','Bu liste kaldırılacak. İçerikler ve izleme kayıtları kütüphanende kalır.',async()=>{await api(`/api/playlists/${encodeURIComponent(el.dataset.list)}`,{method:'DELETE'});routeTo('playlists');notify('Liste silindi.');},'Listeyi sil'),reorder:async el=>{const list=state.playlists.find(l=>String(l.id)===el.dataset.list);if(!list)return;const ids=(list.items||[]).map(i=>i.id),i=ids.indexOf(el.dataset.id),j=i+Number(el.dataset.direction);if(i<0||j<0||j>=ids.length)return;[ids[i],ids[j]]=[ids[j],ids[i]];await api(`/api/playlists/${encodeURIComponent(list.id)}`,{method:'PATCH',body:{order:ids}});render();},category:el=>changeCatalog({category:el.dataset.category,page:1}),page:el=>{changeCatalog({page:el.dataset.page});window.scrollTo({top:0,behavior:'smooth'});},'reset-filters':()=>routeTo(state.route),'clear-search':()=>changeCatalog({q:'',page:1}),'favorite-filter':el=>routeTo('favorites',{kind:el.dataset.kind}),'clear-progress':el=>clearProgress(el.dataset.id),export:()=>exportBackup(),import:()=>$('#importFile').click(),copy:async el=>{const value=el.dataset.value;if(navigator.clipboard?.writeText){try{await navigator.clipboard.writeText(value);notify('Adres kopyalandı.');return;}catch{}}const field=document.createElement('textarea');field.value=value;document.body.append(field);field.select();const copied=document.execCommand('copy');field.remove();notify(copied?'Adres kopyalandı.':`Adres: ${value}`,!copied);}};
 document.addEventListener('click',async event=>{const close=event.target.closest('[data-close]');if(close){closeDialog(close.dataset.close);return;}const el=event.target.closest('[data-action]');if(!el||el.disabled)return;const action=actions[el.dataset.action];if(!action)return;try{await action(el);}catch(error){notify(error.message,true);}});
@@ -1017,7 +1971,7 @@ window.addEventListener('hashchange',()=>{window.scrollTo(0,0);render();});
 function scheduleSyncPoll(){clearTimeout(state.syncTimer);state.syncTimer=null;if(state.status?.catalog?.syncing&&!document.hidden){state.syncTimer=setTimeout(async()=>{state.syncTimer=null;await pollStatus();scheduleSyncPoll();},1500);}}
 async function pollStatus(){if(document.hidden||state.player)return;try{const previous=state.status;const next=await api('/api/status');state.status=next;updateShell();if(previous?.catalog?.syncing&&!next.catalog?.syncing){notify(next.catalog?.error?'Eşitleme tamamlanamadı: '+next.catalog.error:'Kütüphanen güncel.',!!next.catalog?.error);render();}else if(next.catalog?.syncing){scheduleSyncPoll();}else if(previous?.configured!==next.configured||previous?.authorized!==next.authorized||previous?.catalog?.updatedAt!==next.catalog?.updatedAt)render();else if(state.route==='favorites'&&!document.querySelector('dialog[open]')&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName)){const data=await api('/api/favorites');const sig=JSON.stringify(data.items||[]);if(state.route==='favorites'&&$('#main').dataset.favSignature!==sig){$('#main').dataset.favSignature=sig;renderFavorites(data.items||[]);}}else if(state.route.startsWith('playlists')&&!document.querySelector('dialog[open]')&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName)){const data=await api('/api/playlists');const sig=JSON.stringify(data.playlists||[]);if(state.route.startsWith('playlists')&&$('#main').dataset.listSignature!==sig){$('#main').dataset.listSignature=sig;state.playlists=data.playlists||[];renderPlaylists();}}else if(state.route==='home'&&!document.querySelector('dialog[open]')){const data=await api('/api/home');if(state.route==='home')renderHome(data);}}catch{/* Leave the current screen usable during a temporary disconnect. */}}
 async function init(){
-  hydrateIcons();bindPlayer();window.MavieTracks?.bind();
+  hydrateIcons();bindPlayer();window.MavieSubtitles?.bind();window.MavieTracks?.bind();
   $('#localFilePicker')?.addEventListener('change',e=>{const f=e.target.files?.[0];if(f)playLocalFile(f);e.target.value='';});
   let dragDepth=0;
   document.addEventListener('dragenter',e=>{if(e.dataTransfer?.types?.includes('Files')){dragDepth++;if($('#dropOverlay'))$('#dropOverlay').hidden=false;}});
@@ -1026,8 +1980,18 @@ async function init(){
   document.addEventListener('drop',e=>{
     const f=e.dataTransfer?.files?.[0];
     dragDepth=0;if($('#dropOverlay'))$('#dropOverlay').hidden=true;
-    if(f&&(/\.(mp4|mkv|avi|mov|m4v|webm|ts)$/i.test(f.name)||f.type?.startsWith('video/'))){e.preventDefault();playLocalFile(f);}
+    if(!f)return;
+    if(window.MavieSubtitles?.isSubtitleFile(f.name)){
+      e.preventDefault();
+      if(state.player){
+        window.MavieSubtitles.loadExternalFile(f,state.player).catch(err=>notify(err.message||'Altyazı yüklenemedi.',true));
+      }else{
+        notify('Altyazı eklemek için önce bir film veya bölüm aç.',true);
+      }
+      return;
+    }
+    if(/\.(mp4|mkv|avi|mov|m4v|webm|ts)$/i.test(f.name)||f.type?.startsWith('video/')){e.preventDefault();playLocalFile(f);}
   });
-  try{state.status=await api('/api/status');await render();scheduleSyncPoll();}catch(error){$('#main').innerHTML=empty('Mavie sunucusuna ulaşamadık',error.message,'alert',button('Tekrar bağlan','reload'));}setInterval(pollStatus,15000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){pollStatus();scheduleSyncPoll();}});window.addEventListener('pagehide',()=>{clearTimeout(state.syncTimer);state.syncTimer=null;});if('serviceWorker'in navigator&&window.isSecureContext)navigator.serviceWorker.register('/sw.js').catch(()=>{});
+  try{state.status=await api('/api/status');await render();maybeShowStartupProfileGate();scheduleSyncPoll();}catch(error){$('#main').innerHTML=empty('Mavie sunucusuna ulaşamadık',error.message,'alert',button('Tekrar bağlan','reload'));}setInterval(pollStatus,15000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){pollStatus();scheduleSyncPoll();}});window.addEventListener('pagehide',()=>{clearTimeout(state.syncTimer);state.syncTimer=null;});if('serviceWorker'in navigator&&window.isSecureContext)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 }
 init();

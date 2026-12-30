@@ -10,7 +10,17 @@ private val providerIdPattern=Regex("[A-Za-z0-9_-]+")
 private val extensionPattern=Regex("[a-z0-9]{1,10}")
 private val yearInTitlePattern=Regex("\\b((?:19|20)\\d{2})\\b")
 private val fourDigitYearPattern=Regex("\\d{4}")
-internal fun fold(value: String): String = Normalizer.normalize(value.replace('ı','i').replace('İ','i').lowercase(Locale.ROOT),Normalizer.Form.NFD).replace(diacritics,"")
+internal fun fold(value: String): String {
+    var ascii = true
+    for (i in 0 until value.length) {
+        if (value[i].code >= 128) {
+            ascii = false
+            break
+        }
+    }
+    if (ascii) return value.lowercase(Locale.ROOT)
+    return Normalizer.normalize(value.replace('ı','i').replace('İ','i').lowercase(Locale.ROOT),Normalizer.Form.NFD).replace(diacritics,"")
+}
 internal fun JSONObject.text(key: String, fallback: String = ""): String = if(isNull(key))fallback else optString(key,fallback).takeUnless { it == "null" }?:fallback
 internal fun safeImage(value: String): String = value.takeIf { it.startsWith("https://",true)||it.startsWith("http://",true) }?.take(4000)?:""
 internal fun seconds(value: Any?): Double {

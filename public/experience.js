@@ -4,19 +4,38 @@
   const introKey = 'mavie:launch:v1';
   const motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const launchDuration = 720;
+  const videoMaxDuration = 3650;
   const fadeDuration = 180;
   const animations = new Set();
   const observed = new Set();
   const seen = new WeakSet();
-  let intro = null, introTimer = null, removalTimer = null, safetyTimer = null;
-  let navigationEntrance = true, launched = false, scheduled = false, intersection = null;
+  let intro = null, introTimer = null, removalTimer = null, safetyTimer = null, introKeyHandler = null;
+  let navigationEntrance = true, launched = false, scheduled = false, intersection = null, introDoneFired = false;
   const reduced = () => motion?.matches === true;
+  function notifyIntroDone() {
+    if (introDoneFired) return;
+    introDoneFired = true;
+    try {
+      if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('mavie:intro-done'));
+      }
+    } catch {}
+  }
   function removeIntro() {
     clearTimeout(introTimer); clearTimeout(removalTimer); clearTimeout(safetyTimer);
-    if (intro) { intro.hidden = true; intro.remove(); intro = null; scheduleScan(); }
+    if (introKeyHandler && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('keydown', introKeyHandler);
+      introKeyHandler = null;
+    }
+    if (intro) {
+      const vid = typeof intro.querySelector === 'function' ? intro.querySelector('video') : null;
+      if (vid && typeof vid.pause === 'function') { try { vid.pause(); } catch {} }
+      intro.hidden = true; intro.remove(); intro = null; scheduleScan();
+    }
+    notifyIntroDone();
   }
   function finishIntro(immediate = false) {
-    if (!intro) return;
+    if (!intro) { notifyIntroDone(); return; }
     clearTimeout(introTimer);
     if (immediate || reduced() || document.hidden) { removeIntro(); return; }
     intro.classList.add('is-leaving');
@@ -24,16 +43,56 @@
   }
   function startIntro() {
     intro = document.getElementById('mavieLaunch');
-    if (!intro) return;
+    if (!intro) { notifyIntroDone(); return; }
     let played = false;
     try { played = sessionStorage.getItem(introKey) === '1'; sessionStorage.setItem(introKey, '1'); } catch {}
     if (played || reduced() || document.hidden) { removeIntro(); return; }
     launched = true;
     intro.hidden = false;
     intro.classList.add('is-active');
-    introTimer = setTimeout(() => finishIntro(), launchDuration);
-    // A failed transition event or interrupted animation cannot strand a cover.
-    safetyTimer = setTimeout(removeIntro, launchDuration + fadeDuration + 100);
+    const vid = typeof intro.querySelector === 'function' ? intro.querySelector('#mavieIntroVideo') : null;
+    const skipBtn = typeof intro.querySelector === 'function' ? intro.querySelector('#mavieIntroSkip') : null;
+    if (vid) {
+      let usingVideo = false;
+      const activateVideo = () => {
+        if (usingVideo || !intro) return;
+        usingVideo = true;
+        intro.classList.add('has-video');
+        clearTimeout(introTimer);
+        clearTimeout(safetyTimer);
+        introTimer = setTimeout(() => finishIntro(), videoMaxDuration);
+        safetyTimer = setTimeout(removeIntro, videoMaxDuration + fadeDuration + 350);
+      };
+      const fallbackTimer = setTimeout(() => {
+        if (!usingVideo && intro) finishIntro();
+      }, launchDuration);
+      introTimer = fallbackTimer;
+      safetyTimer = setTimeout(removeIntro, videoMaxDuration + fadeDuration + 500);
+      vid.addEventListener?.('playing', activateVideo, {once: true});
+      vid.addEventListener?.('ended', () => finishIntro(), {once: true});
+      vid.addEventListener?.('error', () => { if (!usingVideo) finishIntro(); }, {once: true});
+      skipBtn?.addEventListener?.('click', () => finishIntro());
+      intro.addEventListener?.('click', e => {
+        if (e.target === vid || e.target === intro) finishIntro();
+      });
+      introKeyHandler = e => {
+        if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') finishIntro();
+      };
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('keydown', introKeyHandler);
+      }
+      try {
+        vid.currentTime = 0;
+        const p = vid.play?.();
+        if (p && typeof p.then === 'function') {
+          p.then(activateVideo).catch(() => {});
+        }
+      } catch {}
+    } else {
+      introTimer = setTimeout(() => finishIntro(), launchDuration);
+      // A failed transition event or interrupted animation cannot strand a cover.
+      safetyTimer = setTimeout(removeIntro, launchDuration + fadeDuration + 100);
+    }
   }
   function enter(element, index = 0) {
     if (reduced() || document.hidden || !element.isConnected || !element.animate) return;

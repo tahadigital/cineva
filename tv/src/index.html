@@ -79,6 +79,10 @@
           <span class="tv-nav-icon" aria-hidden="true">&#9881;</span>
           <span class="tv-nav-label">Ayarlar / Bağlan</span>
         </button>
+        <button type="button" class="tv-nav-item" data-tv-focusable="true" data-tv-group="rail" data-action="open-tv-profiles" id="nav-profiles">
+          <span class="tv-nav-icon" aria-hidden="true">&#9786;</span>
+          <span class="tv-nav-label" id="tvNavProfileLabel">Profiller</span>
+        </button>
       </nav>
 
       <div class="tv-rail-status" id="tvRailStatus">
@@ -206,6 +210,29 @@
 
   <!-- Toast Banner -->
   <div id="tvToast" class="tv-toast" hidden></div>
+
+  <!-- Netflix-style Smart TV "Kim İzliyor?" Profile Gate -->
+  <div id="tvProfileGate" class="tv-profile-gate" hidden>
+    <div class="tv-profile-gate-box">
+      <div class="tv-profile-gate-title">Kim izliyor?</div>
+      <div class="tv-profile-gate-sub" id="tvProfileGateSub">Profilini seç — yaş sınırı ve izleme geçmişi profile özel saklanır.</div>
+      <div id="tvProfileCards" class="tv-profile-cards"></div>
+      <div id="tvProfilePinBox" class="tv-profile-pin-box" hidden>
+        <div id="tvProfilePinLabel" class="tv-modal-desc">Profil PIN kodunu girin</div>
+        <div class="tv-field-row">
+          <input id="tvProfilePinInput" type="password" maxlength="8" class="tv-input" placeholder="4-8 haneli PIN" data-tv-focusable="true">
+        </div>
+        <p class="tv-form-error" id="tvProfilePinError" hidden></p>
+        <div class="tv-modal-actions">
+          <button type="button" class="tv-btn tv-btn-primary" id="tvProfilePinConfirmBtn" data-tv-focusable="true">Giriş Yap</button>
+          <button type="button" class="tv-btn tv-btn-secondary" id="tvProfilePinCancelBtn" data-tv-focusable="true">Vazgeç</button>
+        </div>
+      </div>
+      <div class="tv-modal-actions">
+        <button type="button" class="tv-btn tv-btn-secondary" id="tvProfileGateCloseBtn" data-tv-focusable="true">Kapat</button>
+      </div>
+    </div>
+  </div>
 
   <!--TV_PLATFORM_BRIDGE-->
   <script src="vendor/hls.min.js" defer></script>

@@ -51,8 +51,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var collectionTarget by mutableStateOf<UiMedia?>(null)
     var showCollectionPicker by mutableStateOf(false)
     var profiles by mutableStateOf<List<UserProfile>>(emptyList()); private set
-    var activeProfile by mutableStateOf(UserProfile("default", "Ana Profil", "#7C3AED", active = true)); private set
+    var activeProfile by mutableStateOf(UserProfile("default", "Ana Profil", "#7C3AED", active = true, ageLimit = 18)); private set
     var showProfilePicker by mutableStateOf(false)
+    var profileGateResolved by mutableStateOf(false)
     var profileError by mutableStateOf<String?>(null)
     private var page = 0
     private var currentCollection: String? = null
@@ -405,12 +406,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-    fun createProfile(name: String, avatarColor: String, isKids: Boolean, pin: String) {
+    fun createProfile(name: String, avatarColor: String, isKids: Boolean, pin: String, ageLimit: Int = if (isKids) 7 else 18) {
         profileError = null
         viewModelScope.launch {
             try {
-                repository.createProfile(name, avatarColor, isKids, pin)
+                repository.createProfile(name, avatarColor, isKids, pin, ageLimit)
                 refreshProfiles()
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                profileError = message(error)
+            }
+        }
+    }
+    fun updateProfile(
+        id: String,
+        name: String? = null,
+        avatarColor: String? = null,
+        isKids: Boolean? = null,
+        ageLimit: Int? = null,
+        currentPin: String = "",
+        newPin: String = "",
+        clearPin: Boolean = false,
+    ) {
+        profileError = null
+        viewModelScope.launch {
+            try {
+                val updated = repository.updateProfile(id, name, avatarColor, isKids, ageLimit, currentPin, newPin, clearPin)
+                if (updated.active) activeProfile = updated
+                refreshProfiles()
+                notice = "${updated.name} profili güncellendi."
+                if (account.value != null) loadLibrary()
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 profileError = message(error)
@@ -425,6 +450,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activeProfile = repository.switchProfile(id, pin)
                 }
                 refreshProfiles()
+                profileGateResolved = true
                 showProfilePicker = false
                 detail = null
                 notice = "${activeProfile.name} profili aktif."
@@ -484,6 +510,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             progressWrites.withLock {
                 repository.logout()
                 knownItems.clear()
+                profileGateResolved = false
             }
         }
     }

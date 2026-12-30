@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mavie Intro Studio — JavaScript Sinematik Açılış Üretici</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #05070e;
+      color: #f4f7ff;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+    }
+    .studio {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100%;
+      gap: 18px;
+      padding: 20px;
+      background: radial-gradient(circle at 50% 40%, #111630 0%, #05070e 72%);
+    }
+    .stage-wrap {
+      position: relative;
+      width: min(92vw, 1120px);
+      aspect-ratio: 16 / 9;
+      border-radius: 18px;
+      overflow: hidden;
+      box-shadow: 0 32px 96px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.09);
+      background: #05070e;
+    }
+    canvas#introCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 12px 18px;
+      border-radius: 999px;
+      background: rgba(15, 20, 36, 0.84);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      backdrop-filter: blur(14px);
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.07);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 16px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: transform 150ms ease, background 150ms ease, border-color 150ms ease;
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.14); border-color: rgba(34, 211, 238, 0.55); transform: translateY(-1px); }
+    .btn.primary {
+      background: linear-gradient(120deg, #7c3aed, #3b82f6 52%, #06b6d4);
+      border-color: transparent;
+    }
+    .scrubber {
+      width: 210px;
+      accent-color: #22d3ee;
+    }
+    .timecode {
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      color: #9ba7c6;
+      min-width: 82px;
+      text-align: center;
+    }
+    body.render-mode .studio { padding: 0; gap: 0; background: #05070e; }
+    body.render-mode .stage-wrap { width: 100vw; height: 100vh; border-radius: 0; box-shadow: none; }
+    body.render-mode .controls { display: none; }
+  </style>
+</head>
+<body>
+  <main class="studio">
+    <div class="stage-wrap">
+      <canvas id="introCanvas" width="1280" height="720"></canvas>
+    </div>
+    <div class="controls" aria-label="Intro Stüdyo Kontrolleri">
+      <button type="button" id="playBtn" class="btn primary">Tekrar Oynat</button>
+      <input type="range" id="scrubber" class="scrubber" min="0" max="3200" step="16" value="0" aria-label="Zaman çizelgesi">
+      <span id="timecode" class="timecode">0.00 / 3.20s</span>
+      <button type="button" id="exportBtn" class="btn">WebM Video İndir</button>
+    </div>
+  </main>
+  <script src="intro.js"></script>
+</body>
+</html>

@@ -183,33 +183,110 @@ public enum DiscoveryEngine {
         options: [.dotMatchesLineSeparators]
     )
 
+    private static let prefixTokens: Set<String> = ["tr", "en", "us", "uk", "de", "fr", "es", "vip"]
+    private static let techTokens: Set<String> = [
+        "tr", "en", "trsub", "eng", "turkce", "altyazili", "dublaj", "uhd", "fhd", "hd", "4k", "1080p", "720p"
+    ]
+
     public static func discoveryKey(_ value: String) -> String {
-        var text = value
-            .replacingOccurrences(of: "ı", with: "i")
-            .replacingOccurrences(of: "İ", with: "i")
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-            .lowercased()
-        text = prefixRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
-        text = techRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
-        text = nonAlnumRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
-        return text
+        let folded: String
+        if value.utf8.allSatisfy({ $0 < 128 }) {
+            folded = value.lowercased()
+        } else {
+            folded = value
+                .replacingOccurrences(of: "ı", with: "i")
+                .replacingOccurrences(of: "İ", with: "i")
+                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+                .lowercased()
+        }
+        let bytes = Array(folded.utf8)
+        let n = bytes.count
+        var start = 0
+        var p = 0
+        while p < n && (bytes[p] == 32 || bytes[p] == 9 || bytes[p] == 10 || bytes[p] == 13) { p += 1 }
+        let tokStart = p
+        while p < n && bytes[p] >= 97 && bytes[p] <= 122 { p += 1 }
+        let tokLen = p - tokStart
+        if tokLen == 2 || tokLen == 3,
+           let tok = String(bytes: bytes[tokStart..<p], encoding: .ascii),
+           prefixTokens.contains(tok) {
+            var q = p
+            while q < n && (bytes[q] == 32 || bytes[q] == 9 || bytes[q] == 10 || bytes[q] == 13) { q += 1 }
+            if q < n && (bytes[q] == 58 || bytes[q] == 124) {
+                q += 1
+                while q < n && (bytes[q] == 32 || bytes[q] == 9 || bytes[q] == 10 || bytes[q] == 13) { q += 1 }
+                start = q
+            }
+        }
+        var out: [UInt8] = []
+        out.reserveCapacity(n - start)
+        var i = start
+        while i < n {
+            let b = bytes[i]
+            let isAlnum = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            if isAlnum || b == 95 {
+                let wStart = i
+                var hasUnderscore = (b == 95)
+                i += 1
+                while i < n {
+                    let ch = bytes[i]
+                    if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) {
+                        i += 1
+                    } else if ch == 95 {
+                        hasUnderscore = true
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                let wLen = i - wStart
+                var skip = false
+                if !hasUnderscore {
+                    if wLen == 4 &&
+                        ((bytes[wStart] == 49 && bytes[wStart + 1] == 57) || (bytes[wStart] == 50 && bytes[wStart + 1] == 48)) &&
+                        bytes[wStart + 2] >= 48 && bytes[wStart + 2] <= 57 &&
+                        bytes[wStart + 3] >= 48 && bytes[wStart + 3] <= 57 {
+                        skip = true
+                    } else if wLen >= 2 && wLen <= 9,
+                              let tok = String(bytes: bytes[wStart..<i], encoding: .ascii),
+                              techTokens.contains(tok) {
+                        skip = true
+                    }
+                }
+                if !skip {
+                    for k in wStart..<i where bytes[k] != 95 {
+                        out.append(bytes[k])
+                    }
+                }
+            } else {
+                i += 1
+            }
+        }
+        return String(bytes: out, encoding: .ascii) ?? ""
     }
 
-    public static func discoveryTitles(_ name: String) -> Set<String> {
+    public static func discoveryTitles(_ name: String, primaryKey: String? = nil) -> Set<String> {
+        let pk = primaryKey ?? discoveryKey(name)
+        if !name.contains("|") && !name.contains("/") && !name.contains("(") {
+            return pk.count >= 2 ? [pk] : []
+        }
+        var result = Set<String>()
+        if pk.count >= 2 { result.insert(pk) }
         let range = NSRange(name.startIndex..., in: name)
-        var parts = [name]
         let matches = splitTitleRegex.matches(in: name, range: range)
         if !matches.isEmpty {
             var last = name.startIndex
             for m in matches {
                 if let r = Range(m.range, in: name) {
-                    parts.append(String(name[last..<r.lowerBound]))
+                    let k = discoveryKey(String(name[last..<r.lowerBound]))
+                    if k.count >= 2 { result.insert(k) }
                     last = r.upperBound
                 }
             }
-            parts.append(String(name[last...]))
+            let tail = discoveryKey(String(name[last...]))
+            if tail.count >= 2 { result.insert(tail) }
         }
-        return Set(parts.map(discoveryKey).filter { $0.count >= 2 })
+        return result
     }
 
     public static func genreSet(_ raw: String) -> [String] {
@@ -509,8 +586,13 @@ public enum DiscoveryEngine {
 
         var candidates = catalog.filter { $0.kind == .vod || $0.kind == .series }
         var index: [String: [Int]] = [:]
+        index.reserveCapacity(candidates.count)
+        var primaryKeys: [String] = []
+        primaryKeys.reserveCapacity(candidates.count)
         for (i, item) in candidates.enumerated() {
-            for title in discoveryTitles(item.name) {
+            let pk = discoveryKey(item.name)
+            primaryKeys.append(pk)
+            for title in discoveryTitles(item.name, primaryKey: pk) {
                 let k = "\(item.kind.rawValue)|\(title)"
                 index[k, default: []].append(i)
             }
@@ -569,12 +651,22 @@ public enum DiscoveryEngine {
         }
 
         // Deduplicate provider duplicates without merging remakes
+        var rawGenreCache: [String: [String]] = [:]
+        func cachedGenres(_ raw: String) -> [String] {
+            if raw.isEmpty { return [] }
+            if let hit = rawGenreCache[raw] { return hit }
+            let parsed = genreSet(raw)
+            rawGenreCache[raw] = parsed
+            return parsed
+        }
         var uniqueMap: [String: MediaItem] = [:]
+        uniqueMap.reserveCapacity(candidates.count)
         var uniqueOrder: [String] = []
-        for item in candidates {
-            let token = "\(item.kind.rawValue)|\(discoveryKey(item.name))|\(item.year)"
+        uniqueOrder.reserveCapacity(candidates.count)
+        for (i, item) in candidates.enumerated() {
+            let token = "\(item.kind.rawValue)|\(primaryKeys[i])|\(item.year)"
             if let existing = uniqueMap[token] {
-                if genreSet(item.genres).count > genreSet(existing.genres).count {
+                if cachedGenres(item.genres).count > cachedGenres(existing.genres).count {
                     uniqueMap[token] = item
                 }
             } else {
@@ -583,16 +675,24 @@ public enum DiscoveryEngine {
             }
         }
         let pool = uniqueOrder.compactMap { uniqueMap[$0] }
-        var byId: [String: MediaItem] = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0) })
-        for item in pool { byId[item.id] = item }
+        var historyIds = Set(progressByItem.keys)
+        historyIds.formUnion(favoriteIds)
+        var byId: [String: MediaItem] = [:]
+        if !historyIds.isEmpty {
+            var needed = historyIds
+            for item in catalog where historyIds.contains(item.id) {
+                byId[item.id] = item
+                if let p = item.parentId { needed.insert(p) }
+            }
+            for item in catalog where needed.contains(item.id) { byId[item.id] = item }
+            for item in pool where needed.contains(item.id) { byId[item.id] = item }
+        }
 
         // Compute personalized genre affinity from viewing history & favorites
         var watched = Set<String>()
         var weights: [String: Double] = [:]
         var seeds: [MediaItem] = []
 
-        var historyIds = Set(progressByItem.keys)
-        historyIds.formUnion(favoriteIds)
         for rawId in historyIds {
             let sourceItem = byId[rawId]
             let targetId = sourceItem?.parentId ?? rawId
@@ -615,7 +715,7 @@ public enum DiscoveryEngine {
                 days = 30.0
             }
             affinity *= pow(0.5, days / 90.0)
-            let gs = genreSet(item.genres)
+            let gs = cachedGenres(item.genres)
             for g in gs {
                 weights[g, default: 0] += affinity
             }
@@ -624,7 +724,7 @@ public enum DiscoveryEngine {
             }
         }
 
-        let genreCache: [String: [String]] = Dictionary(uniqueKeysWithValues: pool.map { ($0.id, genreSet($0.genres)) })
+        let genreCache: [String: [String]] = Dictionary(uniqueKeysWithValues: pool.map { ($0.id, cachedGenres($0.genres)) })
         func score(_ item: MediaItem) -> Double {
             let gs = genreCache[item.id] ?? []
             let w = gs.reduce(0.0) { $0 + (weights[$1] ?? 0.0) }
@@ -653,7 +753,7 @@ public enum DiscoveryEngine {
             return (0...21).contains(delta)
         }()
 
-        let ranked = pool.sorted { score($0) > score($1) }
+        let ranked = pool.map { ($0, score($0)) }.sorted { $0.1 > $1.1 }.map(\.0)
         var personalVod: [MediaItem] = []
         var personalSeries: [MediaItem] = []
         var byGenre: [String: [MediaItem]] = [:]

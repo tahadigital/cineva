@@ -2,7 +2,7 @@
 <widget xmlns="http://www.w3.org/ns/widgets"
         xmlns:tizen="http://tizen.org/ns/widgets"
         id="http://mavie.app/tv"
-        version="2.2.0"
+        version="2.3.0"
         width="1920"
         height="1080"
         viewmodes="maximized">

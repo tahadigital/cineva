@@ -112,11 +112,15 @@ _NONALNUM_RE = re.compile(r'[^a-z0-9]')
 
 @functools.lru_cache(maxsize=60000)
 def key(text):
-    text = str(text or '').replace('ı', 'i').replace('İ', 'i').lower()
-    text = ''.join(c for c in unicodedata.normalize('NFKD', text) if not unicodedata.combining(c))
-    text = _PREFIX_RE.sub('', text)
-    text = _TECH_RE.sub(' ', text)
-    return _NONALNUM_RE.sub('', text)
+    raw = str(text or '')
+    if raw.isascii():
+        s = raw.lower()
+    else:
+        s = raw.replace('ı', 'i').replace('İ', 'i').lower()
+        s = ''.join(c for c in unicodedata.normalize('NFKD', s) if not unicodedata.combining(c))
+    s = _PREFIX_RE.sub('', s)
+    s = _TECH_RE.sub(' ', s)
+    return _NONALNUM_RE.sub('', s)
 
 
 def _num(value, default=0.0):
@@ -129,9 +133,20 @@ def _num(value, default=0.0):
         return default
 
 
-def titles(name):
+def titles(name, primary_key=None):
     text = str(name or '')
-    return {k for s in [text, *_SPLIT_RE.split(text)] if len(k := key(s)) >= 2}
+    pk = key(text) if primary_key is None else primary_key
+    if '|' not in text and '/' not in text and '(' not in text:
+        return {pk} if len(pk) >= 2 else set()
+    out = set()
+    if len(pk) >= 2:
+        out.add(pk)
+    for part in _SPLIT_RE.split(text):
+        if part != text:
+            k = key(part)
+            if len(k) >= 2:
+                out.add(k)
+    return out
 
 
 def _tmdb_key(explicit=None):
@@ -450,6 +465,58 @@ def refresh(directory, api_key=None, language='tr-TR'):
             _running = bool(_running_dirs)
 
 
+def feed_stamp(directory):
+    """Fast O(1) stamp for discovery-public.json without parsing multi-MB JSON."""
+    dir_key = _dir_key(directory)
+    path = dir_key / 'discovery-public.json'
+    try:
+        st = path.stat()
+        return ('file', st.st_mtime_ns, st.st_size)
+    except OSError:
+        pass
+    with _lock:
+        mem = _read_mem(dir_key)
+        if mem is not None:
+            return (
+                'mem',
+                _num(mem.get('updatedAt'), 0.0),
+                len(mem.get('metas') or ()),
+                len(mem.get('charts') or ()),
+            )
+    return ('missing', 0, 0)
+
+
+def trigger_refresh_if_needed(directory, enabled=True):
+    """Kick off background discovery refresh without blocking startup JSON load."""
+    if not enabled:
+        return
+    dir_key = _dir_key(directory)
+    with _lock:
+        mem = _read_mem(dir_key)
+        if mem is not None:
+            updated = _num(mem.get('updatedAt'), 0.0)
+        else:
+            path = dir_key / 'discovery-public.json'
+            try:
+                updated = path.stat().st_mtime
+            except OSError:
+                updated = 0.0
+        state = _get_dir_state(dir_key)
+        now = time.time()
+        if (
+            now - updated > 21600
+            and dir_key not in _running_dirs
+            and now >= state['next_retry_at']
+        ):
+            _running_dirs.add(dir_key)
+            state['attempt'] = now
+            try:
+                threading.Thread(target=refresh, args=(directory,), daemon=True, name='discovery-refresh').start()
+            except BaseException:
+                _running_dirs.discard(dir_key)
+                raise
+
+
 def snapshot(directory, enabled=True):
     global _memory, _running, _attempt
     dir_key = _dir_key(directory)
@@ -520,9 +587,14 @@ def build(catalog, history, feed, today=None):
     feed = feed if isinstance(feed, dict) else {}
     candidates = [dict(i) for i in catalog if isinstance(i, dict) and i.get('kind') in ('vod', 'series')]
     index = {}
+    primary_keys = []
     for item in candidates:
-        for title in titles(item.get('name')):
-            index.setdefault((item['kind'], title), []).append(item)
+        name = item.get('name') or ''
+        pk = key(name)
+        primary_keys.append(pk)
+        kind = item['kind']
+        for title in titles(name, pk):
+            index.setdefault((kind, title), []).append(item)
     identities = {}
     for item in candidates:
         for field in ('imdbId', 'tmdbId'):
@@ -573,14 +645,34 @@ def build(catalog, history, feed, today=None):
         if not item.get('year'):
             item['year'] = str(meta.get('year') or meta.get('releaseInfo') or '')[:4]
 
+    item_genres = {}
+
+    def cached_genres(item):
+        iid = item.get('id')
+        if iid is not None and iid in item_genres:
+            return item_genres[iid]
+        gs = genres(item)
+        if iid is not None:
+            item_genres[iid] = gs
+        return gs
+
     unique = {}
-    for item in candidates:
-        token = (item['kind'], key(item.get('name')), item.get('year') or '')
-        if token not in unique or len(genres(item)) > len(genres(unique[token])):
+    for item, pk in zip(candidates, primary_keys):
+        token = (item['kind'], pk, item.get('year') or '')
+        prev = unique.get(token)
+        if prev is None or len(cached_genres(item)) > len(cached_genres(prev)):
             unique[token] = item
     candidates = list(unique.values())
-    by_id = {i['id']: i for i in catalog if isinstance(i, dict) and i.get('id')}
-    by_id.update({i['id']: i for i in candidates})
+    needed_ids = {h.get('parentId') or h.get('id') for h in history if isinstance(h, dict)}
+    needed_ids.discard(None)
+    by_id = {}
+    if needed_ids:
+        for i in catalog:
+            if isinstance(i, dict) and i.get('id') in needed_ids:
+                by_id[i['id']] = i
+        for i in candidates:
+            if i.get('id') in needed_ids:
+                by_id[i['id']] = i
 
     watched, weights, seeds = set(), {}, []
     for h in history:
@@ -604,14 +696,15 @@ def build(catalog, history, feed, today=None):
         except ValueError:
             days = 30
         affinity *= math.pow(.5, days / 90)
-        for genre in genres(item):
+        gs_h = cached_genres(item)
+        for genre in gs_h:
             weights[genre] = weights.get(genre, 0) + affinity
-        if genres(item):
+        if gs_h:
             seeds.append(item)
 
     def score(i):
         return (
-            sum(weights.get(g, 0) for g in genres(i))
+            sum(weights.get(g, 0) for g in cached_genres(i))
             + min(10, _num(i.get('rating'), 0.0)) * .08
             + 1 / (1 + _num(i.get('globalRank'), 999.0))
         )
@@ -648,7 +741,7 @@ def build(catalog, history, feed, today=None):
     personal_by_kind = {'vod': [], 'series': []}
     by_genre = {}
     for i in ranked:
-        gs = genres(i)
+        gs = cached_genres(i)
         if not gs:
             continue
         k = i['kind']

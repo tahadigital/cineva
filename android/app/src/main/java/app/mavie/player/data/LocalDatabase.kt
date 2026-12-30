@@ -143,9 +143,27 @@ internal interface CatalogStore {
     fun items(account: String, where: String = "1", args: List<String> = emptyList(), order: String = "i.added DESC,i.name COLLATE NOCASE,i.id", limit: Int = 60, offset: Int = 0, checkCancelled: () -> Unit = {}): List<MediaItem>
     fun slimItems(account: String, where: String = "1", args: List<String> = emptyList(), order: String = "i.added DESC,i.name COLLATE NOCASE,i.id", limit: Int = 60, offset: Int = 0, checkCancelled: () -> Unit = {}): List<MediaItem> =
         items(account, where, args, order, limit, offset, checkCancelled)
-    fun kidsCatalogPage(account: String, kind: MediaKind, where: String, args: List<String>, page: Int, pageSize: Int): CatalogPage {
+    fun slimItemsByIds(account: String, ids: List<String>, checkCancelled: () -> Unit = {}): Map<String, MediaItem> {
+        val out = HashMap<String, MediaItem>(ids.size)
+        for (id in ids) {
+            checkCancelled()
+            item(account, id)?.let { out[id] = it }
+        }
+        return out
+    }
+    fun historySignature(account: String): String = ""
+    fun kidsCatalogPage(
+        account: String,
+        kind: MediaKind,
+        where: String,
+        args: List<String>,
+        page: Int,
+        pageSize: Int,
+        ageLimit: Int = 7,
+        isKids: Boolean = ageLimit <= 7,
+    ): CatalogPage {
         val filtered = items(account, where, args, limit = 20000).filter {
-            it.kind == kind && !AdultContentFilter.isAdult(it.name, it.categoryName)
+            it.kind == kind && AdultContentFilter.isAllowed(it.name, it.categoryName, it.genres, ageLimit, isKids)
         }
         val from = (page * pageSize).coerceAtMost(filtered.size)
         val to = ((page + 1) * pageSize).coerceAtMost(filtered.size)
@@ -171,7 +189,17 @@ internal interface CatalogStore {
     fun deletePlaylist(account: String, playlistId: String)
     fun profiles(): List<UserProfile>
     fun activeProfile(): UserProfile
-    fun createProfile(name: String, avatarColor: String, isKids: Boolean, pin: String): UserProfile
+    fun createProfile(name: String, avatarColor: String, isKids: Boolean, pin: String, ageLimit: Int = if (isKids) 7 else 18): UserProfile
+    fun updateProfile(
+        profileId: String,
+        name: String? = null,
+        avatarColor: String? = null,
+        isKids: Boolean? = null,
+        ageLimit: Int? = null,
+        currentPin: String = "",
+        newPin: String = "",
+        clearPin: Boolean = false,
+    ): UserProfile = throw IptvException("Profil düzenleme desteklenmiyor.", MavieErrorCode.INVALID_INPUT)
     fun deleteProfile(account: String?, profileId: String)
     fun switchProfile(account: String?, targetId: String, pin: String = ""): UserProfile
     fun saveSeriesDetail(account: String, updated: MediaItem, episodes: List<MediaItem>, infoJson: String)
@@ -180,7 +208,7 @@ internal interface CatalogStore {
     fun close() {}
 }
 
-internal class LocalDatabase(context: Context, name: String = "mavie_library.db") : SQLiteOpenHelper(context, name, null, 5), CatalogStore {
+internal class LocalDatabase(context: Context, name: String = "mavie_library.db") : SQLiteOpenHelper(context, name, null, 6), CatalogStore {
     init { setWriteAheadLoggingEnabled(true) }
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
@@ -206,14 +234,24 @@ internal class LocalDatabase(context: Context, name: String = "mavie_library.db"
         if(oldVersion<3)db.execSQL("CREATE INDEX IF NOT EXISTS items_recent ON items(account,kind,added DESC,name COLLATE NOCASE,id)")
         if(oldVersion<4)ensureProfileSchema(db)
         if(oldVersion<5)db.execSQL("ALTER TABLE items ADD COLUMN slim_body TEXT")
+        if(oldVersion<6)ensureProfileSchema(db)
     }
 
     private fun ensureProfileSchema(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,name TEXT NOT NULL,avatar_color TEXT NOT NULL,is_kids INTEGER DEFAULT 0,pin_hash TEXT DEFAULT '',active INTEGER DEFAULT 0,created_at TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,name TEXT NOT NULL,avatar_color TEXT NOT NULL,is_kids INTEGER DEFAULT 0,pin_hash TEXT DEFAULT '',active INTEGER DEFAULT 0,created_at TEXT NOT NULL,age_limit INTEGER DEFAULT 18)")
         db.execSQL("CREATE TABLE IF NOT EXISTS profile_snapshots(account TEXT NOT NULL,profile_id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(account,profile_id))")
+        val cols = buildSet {
+            db.rawQuery("PRAGMA table_info(profiles)", null).use { c ->
+                while (c.moveToNext()) add(c.getString(1))
+            }
+        }
+        if ("age_limit" !in cols) {
+            db.execSQL("ALTER TABLE profiles ADD COLUMN age_limit INTEGER DEFAULT 18")
+        }
+        db.execSQL("UPDATE profiles SET age_limit=7 WHERE is_kids=1 AND (age_limit IS NULL OR age_limit>=18)")
         val hasProfiles = db.rawQuery("SELECT COUNT(*) FROM profiles", null).use { it.moveToFirst(); it.getInt(0) > 0 }
         if (!hasProfiles) {
-            db.insertWithOnConflict("profiles", null, values("id" to "default", "name" to "Ana Profil", "avatar_color" to "#7C3AED", "is_kids" to 0, "pin_hash" to "", "active" to 1, "created_at" to nowIso()), SQLiteDatabase.CONFLICT_IGNORE)
+            db.insertWithOnConflict("profiles", null, values("id" to "default", "name" to "Ana Profil", "avatar_color" to "#7C3AED", "is_kids" to 0, "pin_hash" to "", "active" to 1, "created_at" to nowIso(), "age_limit" to 18), SQLiteDatabase.CONFLICT_IGNORE)
         }
     }
 
@@ -346,7 +384,56 @@ internal class LocalDatabase(context: Context, name: String = "mavie_library.db"
         }
     }
 
-    override fun kidsCatalogPage(account: String, kind: MediaKind, where: String, args: List<String>, page: Int, pageSize: Int): CatalogPage {
+    override fun slimItemsByIds(account: String, ids: List<String>, checkCancelled: () -> Unit): Map<String, MediaItem> {
+        if (ids.isEmpty()) return emptyMap()
+        val result = HashMap<String, MediaItem>(ids.size)
+        val db = readableDatabase
+        var start = 0
+        while (start < ids.size) {
+            checkCancelled()
+            val end = minOf(start + 400, ids.size)
+            val chunk = ids.subList(start, end)
+            val placeholders = chunk.joinToString(",") { "?" }
+            val queryArgs = Array(chunk.size + 1) { idx -> if (idx == 0) account else chunk[idx - 1] }
+            db.rawQuery("$slimItemSelect WHERE i.account=? AND i.id IN ($placeholders)", queryArgs).use { cursor ->
+                while (cursor.moveToNext()) {
+                    checkCancelled()
+                    val item = readItem(cursor, account, includeDetails = false)
+                    result[item.id] = item
+                }
+            }
+            start = end
+        }
+        return result
+    }
+
+    override fun historySignature(account: String): String {
+        val db = readableDatabase
+        val prog = db.rawQuery(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(CAST(position AS INTEGER)), 0), COALESCE(SUM(completed), 0) FROM progress WHERE account=?",
+            arrayOf(account),
+        ).use {
+            if (it.moveToFirst()) "${it.getLong(0)}:${it.getString(1)}:${it.getLong(2)}:${it.getLong(3)}" else "0::0:0"
+        }
+        val favs = db.rawQuery(
+            "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM favorites WHERE account=?",
+            arrayOf(account),
+        ).use {
+            if (it.moveToFirst()) "${it.getLong(0)}:${it.getString(1)}" else "0:"
+        }
+        return "$prog|$favs"
+    }
+
+    override fun kidsCatalogPage(
+        account: String,
+        kind: MediaKind,
+        where: String,
+        args: List<String>,
+        page: Int,
+        pageSize: Int,
+        ageLimit: Int,
+        isKids: Boolean,
+    ): CatalogPage {
         val startIdx = page * pageSize
         val endIdx = startIdx + pageSize
         var kidsTotal = 0
@@ -359,7 +446,7 @@ internal class LocalDatabase(context: Context, name: String = "mavie_library.db"
                 val id = cursor.getString(0)
                 val name = cursor.getString(1)
                 val categoryName = cursor.getString(2)
-                if (!AdultContentFilter.isAdult(name, categoryName)) {
+                if (AdultContentFilter.isAllowed(name, categoryName, "", ageLimit, isKids)) {
                     if (kidsTotal in startIdx until endIdx) {
                         pageIds.add(id)
                     }
@@ -463,27 +550,99 @@ internal class LocalDatabase(context: Context, name: String = "mavie_library.db"
     override fun deletePlaylist(account: String, playlistId: String) { writableDatabase.delete("playlists","account=? AND id=?",arrayOf(account,playlistId)) }
 
     override fun profiles(): List<UserProfile> = readableDatabase.rawQuery(
-        "SELECT id,name,avatar_color,is_kids,pin_hash,active FROM profiles ORDER BY CASE WHEN id='default' THEN 0 ELSE 1 END, created_at",
+        "SELECT id,name,avatar_color,is_kids,pin_hash,active,COALESCE(age_limit, CASE WHEN is_kids=1 THEN 7 ELSE 18 END) FROM profiles ORDER BY CASE WHEN id='default' THEN 0 ELSE 1 END, created_at",
         null,
     ).use { c ->
         buildList {
             while (c.moveToNext()) {
-                add(UserProfile(c.getString(0), c.getString(1), c.getString(2), c.getInt(3) != 0, c.getString(4).isNotEmpty(), c.getInt(5) != 0))
+                val isKids = c.getInt(3) != 0
+                val ageLimit = AdultContentFilter.normalizeAgeLimit(c.getInt(6), isKids)
+                add(UserProfile(c.getString(0), c.getString(1), c.getString(2), isKids || ageLimit <= 7, c.getString(4).isNotEmpty(), c.getInt(5) != 0, ageLimit))
             }
         }
     }
 
     override fun activeProfile(): UserProfile = profiles().firstOrNull { it.active } ?: profiles().firstOrNull()
-        ?: UserProfile("default", "Ana Profil", "#7C3AED", active = true)
+        ?: UserProfile("default", "Ana Profil", "#7C3AED", active = true, ageLimit = 18)
 
-    override fun createProfile(name: String, avatarColor: String, isKids: Boolean, pin: String): UserProfile {
+    override fun createProfile(name: String, avatarColor: String, isKids: Boolean, pin: String, ageLimit: Int): UserProfile {
         val clean = name.trim().take(60)
         if (clean.isEmpty()) throw IptvException("Profil adı boş olamaz.", MavieErrorCode.INVALID_INPUT)
+        val normalizedAge = AdultContentFilter.normalizeAgeLimit(ageLimit, isKids)
+        val effectiveKids = isKids || normalizedAge <= 7
         val color = if (avatarColor.matches(Regex("^#[0-9A-Fa-f]{6}$"))) avatarColor else "#7C3AED"
         val pinHash = ProfilePinHasher.hash(pin)
         val id = "p_" + UUID.randomUUID().toString().replace("-", "").take(12)
-        writableDatabase.insertOrThrow("profiles", null, values("id" to id, "name" to clean, "avatar_color" to color, "is_kids" to if (isKids) 1 else 0, "pin_hash" to pinHash, "active" to 0, "created_at" to nowIso()))
-        return UserProfile(id, clean, color, isKids, pinHash.isNotEmpty(), false)
+        writableDatabase.insertOrThrow(
+            "profiles",
+            null,
+            values(
+                "id" to id,
+                "name" to clean,
+                "avatar_color" to color,
+                "is_kids" to if (effectiveKids) 1 else 0,
+                "pin_hash" to pinHash,
+                "active" to 0,
+                "created_at" to nowIso(),
+                "age_limit" to normalizedAge,
+            ),
+        )
+        return UserProfile(id, clean, color, effectiveKids, pinHash.isNotEmpty(), false, normalizedAge)
+    }
+
+    override fun updateProfile(
+        profileId: String,
+        name: String?,
+        avatarColor: String?,
+        isKids: Boolean?,
+        ageLimit: Int?,
+        currentPin: String,
+        newPin: String,
+        clearPin: Boolean,
+    ): UserProfile {
+        val existing = readableDatabase.rawQuery(
+            "SELECT id,name,avatar_color,is_kids,pin_hash,active,COALESCE(age_limit, CASE WHEN is_kids=1 THEN 7 ELSE 18 END) FROM profiles WHERE id=?",
+            arrayOf(profileId),
+        ).use { c ->
+            if (!c.moveToFirst()) throw IptvException("Profil bulunamadı.", MavieErrorCode.PROFILE_NOT_FOUND)
+            Triple(
+                UserProfile(c.getString(0), c.getString(1), c.getString(2), c.getInt(3) != 0, c.getString(4).isNotEmpty(), c.getInt(5) != 0, c.getInt(6)),
+                c.getString(4),
+                c.getInt(5) != 0,
+            )
+        }
+        val oldProfile = existing.first
+        val oldPinHash = existing.second
+        if (oldPinHash.isNotEmpty() && !ProfilePinHasher.verify(currentPin, oldPinHash)) {
+            throw IptvException("Mevcut profil PIN kodu hatalı.", MavieErrorCode.PROFILE_PIN_INVALID)
+        }
+        val finalName = (name?.trim()?.take(60) ?: oldProfile.name)
+        if (finalName.isEmpty()) throw IptvException("Profil adı boş olamaz.", MavieErrorCode.INVALID_INPUT)
+        val finalColor = if (avatarColor != null && avatarColor.matches(Regex("^#[0-9A-Fa-f]{6}$"))) avatarColor else oldProfile.avatarColor
+        val finalAge = when {
+            ageLimit != null -> AdultContentFilter.normalizeAgeLimit(ageLimit, isKids == true)
+            isKids != null -> if (isKids) 7 else 18
+            else -> AdultContentFilter.normalizeAgeLimit(oldProfile.ageLimit, oldProfile.isKids)
+        }
+        val finalKids = (isKids == true) || finalAge <= 7
+        val finalPinHash = when {
+            clearPin -> ""
+            newPin.isNotBlank() -> ProfilePinHasher.hash(newPin)
+            else -> oldPinHash
+        }
+        writableDatabase.update(
+            "profiles",
+            values(
+                "name" to finalName,
+                "avatar_color" to finalColor,
+                "is_kids" to if (finalKids) 1 else 0,
+                "pin_hash" to finalPinHash,
+                "age_limit" to finalAge,
+            ),
+            "id=?",
+            arrayOf(profileId),
+        )
+        return UserProfile(profileId, finalName, finalColor, finalKids, finalPinHash.isNotEmpty(), existing.third, finalAge)
     }
 
     override fun deleteProfile(account: String?, profileId: String) {

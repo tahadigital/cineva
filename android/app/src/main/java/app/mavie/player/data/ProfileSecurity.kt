@@ -9,13 +9,58 @@ import javax.crypto.spec.PBEKeySpec
  * Pure-Kotlin security & parental filter helpers shared between runtime and JVM unit tests.
  */
 object AdultContentFilter {
+    private val explicitAdultPattern = Regex(
+        "(?:^|\\W)(?:\\+18|18\\+)(?=$|\\W)|\\b(?:adult|yetişkin|yetiskin|erotic|erotik|xxx|porn|nsfw)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val mature16Pattern = Regex(
+        "(?:^|\\W)(?:\\+16|16\\+)(?=$|\\W)|\\b(?:korku|horror|slasher|gore|vahşet|vahset|kanlı|kanli)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val teen13Pattern = Regex(
+        "(?:^|\\W)(?:\\+13|13\\+)(?=$|\\W)|\\b(?:gerilim|thriller|suç|suc|crime|savaş|savas|şiddet|siddet|violence)\\b",
+        RegexOption.IGNORE_CASE,
+    )
     private val pattern = Regex(
         "(?:^|\\W)(?:\\+18|18\\+)(?=$|\\W)|\\b(?:adult|yetişkin|yetiskin|erotic|erotik|xxx|porn|korku|horror)\\b",
         RegexOption.IGNORE_CASE,
     )
 
+    fun normalizeAgeLimit(ageLimit: Int?, isKids: Boolean = false): Int {
+        if (ageLimit != null) {
+            return when {
+                ageLimit <= 7 -> 7
+                ageLimit <= 13 -> 13
+                ageLimit <= 16 -> 16
+                else -> 18
+            }
+        }
+        return if (isKids) 7 else 18
+    }
+
     fun isAdult(name: String, categoryName: String): Boolean =
         pattern.containsMatchIn(name) || pattern.containsMatchIn(categoryName)
+
+    fun isAllowed(
+        name: String,
+        categoryName: String,
+        genres: String = "",
+        ageLimit: Int = 18,
+        isKids: Boolean = false,
+    ): Boolean {
+        val limit = if (isKids && ageLimit > 7) 7 else normalizeAgeLimit(ageLimit, isKids)
+        if (limit >= 18) return true
+        val parts = arrayOf(name, categoryName, genres)
+        for (part in parts) {
+            if (part.isBlank()) continue
+            if (explicitAdultPattern.containsMatchIn(part)) return false
+            if (limit <= 13 && mature16Pattern.containsMatchIn(part)) return false
+            if (limit <= 7 && (pattern.containsMatchIn(part) || teen13Pattern.containsMatchIn(part))) return false
+        }
+        return true
+    }
+
+    fun isRestricted(profile: UserProfile): Boolean = profile.isKids || profile.ageLimit < 18
 }
 
 object ProfilePinHasher {

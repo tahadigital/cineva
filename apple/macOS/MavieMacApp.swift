@@ -346,7 +346,7 @@ final class MavieMacDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     @objc private func showAbout() {
         let alert = NSAlert()
         alert.messageText = "Mavie Medya Merkezi"
-        alert.informativeText = "Sürüm 2.2.0\nTamamen ücretsiz ve hesap gerektirmeyen yerel medya sunucusu, HLS oynatıcı ve yerel ağ (LAN) eşitlemesi ile macOS masaüstü uygulaması."
+        alert.informativeText = "Sürüm 2.3.0\nTamamen ücretsiz ve hesap gerektirmeyen yerel medya sunucusu, HLS oynatıcı, profil kilidi ve yaş sınırlamasıyla macOS masaüstü uygulaması."
         alert.addButton(withTitle: "Tamam")
         alert.runModal()
     }

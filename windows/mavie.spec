@@ -86,6 +86,8 @@ a = Analysis(
             [
                 'server',
                 'playback',
+                'subtitles',
+                'thumbnails',
                 'discovery',
                 'sports',
                 'm3u',

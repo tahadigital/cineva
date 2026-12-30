@@ -107,8 +107,8 @@ else
     /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$PLIST" 2>/dev/null || true
 fi
 set_plist_str CFBundleDisplayName Mavie
-set_plist_str CFBundleShortVersionString 2.2.0
-set_plist_str CFBundleVersion 220
+set_plist_str CFBundleShortVersionString 2.3.0
+set_plist_str CFBundleVersion 230
 /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsArbitraryLoads true" "$PLIST" 2>/dev/null || {
     /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
     /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST" 2>/dev/null || true

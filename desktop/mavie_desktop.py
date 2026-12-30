@@ -325,7 +325,7 @@ def wait_for_health(
                 if data.get('app') == 'mavie' and data.get('ok') is True:
                     return True
         except Exception:
-            time.sleep(0.15)
+            time.sleep(0.03)
     return False
 
 

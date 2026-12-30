@@ -141,6 +141,30 @@ class DiscoveryTest {
     }
 
     @Test
+    fun discoveryKeyMatchesLegacyRegexAcrossEdgeCases() {
+        val prefix = Regex("^\\s*(?:tr|en|us|uk|de|fr|es|vip)\\s*[:|]\\s*")
+        val tech = Regex("\\b(?:19|20)\\d{2}\\b|\\b(?:tr|en|trsub|eng|turkce|altyazili|dublaj|uhd|fhd|hd|4k|1080p|720p)\\b")
+        val nonAlnum = Regex("[^a-z0-9]")
+        fun legacy(value: String) = fold(value).replace(prefix, "").replace(tech, " ").replace(nonAlnum, "")
+
+        val samples = listOf(
+            "TR: The Matrix (1999) 4K UHD TR Dublaj",
+            "  VIP | Dune: Part Two | 2024 | TR-EN",
+            "tr:vip:foo_hd_bar 1080p",
+            "10 Bin Adım (2020) TR",
+            "007: Bir Milyona Giden Yol | TR SUB",
+            "İstanbul'un Şarkısı (1999a) _hd_ 720p",
+            "en : 2026 Altyazılı Türkçe FHD",
+            "\"Kurtuluş\" Lisesi | TR",
+            "1984",
+            "",
+        )
+        for (sample in samples) {
+            assertEquals("Mismatch for $sample", legacy(sample), discoveryKey(sample))
+        }
+    }
+
+    @Test
     fun cancelledLargeCatalogStopsBeforeBuildingRecommendations() {
         val catalog = List(10_000) { MediaItem("vod:$it", "$it", "Film $it", MediaKind.VOD) }
         val operation = Job()

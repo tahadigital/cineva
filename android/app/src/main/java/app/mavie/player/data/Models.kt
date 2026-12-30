@@ -104,7 +104,15 @@ data class HomeSections(
 )
 data class TrackPreference(val audioId: Int? = null, val subtitleId: Int? = null, val subtitleOff: Boolean = true)
 data class Playlist(val id: String, val name: String, val count: Int, val items: List<MediaItem> = emptyList())
-data class UserProfile(val id: String, val name: String, val avatarColor: String, val isKids: Boolean = false, val hasPin: Boolean = false, val active: Boolean = false)
+data class UserProfile(
+    val id: String,
+    val name: String,
+    val avatarColor: String,
+    val isKids: Boolean = false,
+    val hasPin: Boolean = false,
+    val active: Boolean = false,
+    val ageLimit: Int = if (isKids) 7 else 18,
+)
 data class SyncState(val running: Boolean = false, val message: String = "", val completedSteps: Int = 0, val totalSteps: Int = 6, val error: String? = null)
 
 enum class MavieErrorCode {

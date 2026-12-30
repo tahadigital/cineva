@@ -21,6 +21,8 @@ a = Analysis(
     hiddenimports=[
         'server',
         'playback',
+        'subtitles',
+        'thumbnails',
         'discovery',
         'sports',
         'm3u',

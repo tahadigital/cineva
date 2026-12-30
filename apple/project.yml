@@ -9,8 +9,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "2.2.0"
-    CURRENT_PROJECT_VERSION: "220"
+    MARKETING_VERSION: "2.3.0"
+    CURRENT_PROJECT_VERSION: "230"
 
 targets:
   MavieMacOS:
