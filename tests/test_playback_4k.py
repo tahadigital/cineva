@@ -477,8 +477,9 @@ class Real4KPlaybackTests(unittest.TestCase):
             ]
         else:
             v_enc = [
+                "-vf", "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
                 "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
-                "-x265-params", "log-level=error:keyint=120:min-keyint=120:scenecut=0:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+                "-x265-params", "log-level=error:keyint=120:min-keyint=120:scenecut=0:hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
                 "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
             ]
         subprocess.run(
