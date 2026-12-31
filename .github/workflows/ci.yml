@@ -34,18 +34,12 @@ jobs:
         with:
           node-version: '22'
       - name: Install optional media dependency
-        run: pip install -r requirements.txt
-      - name: Install native Ubuntu FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        run: |
+          pip install -r requirements.txt
+          python -c "import imageio_ffmpeg, subprocess; exe = imageio_ffmpeg.get_ffmpeg_exe(); print('Bundled FFmpeg:', exe); print(subprocess.run([exe, '-version'], capture_output=True, text=True).stdout.splitlines()[0])"
       - name: Run Python Unit & Integration Tests
-        env:
-          FFMPEG_PATH: /usr/bin/ffmpeg
-          IMAGEIO_FFMPEG_EXE: /usr/bin/ffmpeg
         run: python -m unittest tests/test_*.py -v
       - name: Run Python E2E Suite (Tiers 1-4)
-        env:
-          FFMPEG_PATH: /usr/bin/ffmpeg
-          IMAGEIO_FFMPEG_EXE: /usr/bin/ffmpeg
         run: python -m tests.e2e.runner --tier all -v
       - name: Run Web Frontend & Website Unit Tests
         run: node --test tests/test_*.mjs

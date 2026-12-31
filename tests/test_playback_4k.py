@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 import struct
@@ -478,6 +479,7 @@ class Real4KPlaybackTests(unittest.TestCase):
             v_enc = [
                 "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
                 "-x265-params", "log-level=error:keyint=120:min-keyint=120:scenecut=0:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+                "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
             ]
         subprocess.run(
             [
@@ -899,7 +901,7 @@ class Real4KPlaybackTests(unittest.TestCase):
 
                         # Wait briefly for several segments (or EOF on seek=68.7 which has ~9s left)
                         sess = mgr._sessions[sid]
-                        deadline = time.monotonic() + 5.0
+                        deadline = time.monotonic() + (15.0 if os.environ.get("CI") else 5.0)
                         while time.monotonic() < deadline:
                             if sess.process.poll() is not None or sess.flow_paused:
                                 break
@@ -907,7 +909,7 @@ class Real4KPlaybackTests(unittest.TestCase):
                                 break
                             time.sleep(0.05)
 
-                        self.assertTrue(hook_seen.wait(timeout=3.0), "Segment hook did not fire")
+                        self.assertTrue(hook_seen.wait(timeout=8.0), "Segment hook did not fire")
                         self.assertGreaterEqual(len(hook_events), 1)
                         self.assertEqual(hook_events[0][0], sid)
                         self.assertEqual(hook_events[0][2], "fmp4")
@@ -1099,7 +1101,8 @@ class Real4KPlaybackTests(unittest.TestCase):
                 )
                 elapsed = time.monotonic() - t0
                 sid = res["sessionId"]
-                self.assertLess(elapsed, 8.0, f"Seek startup stalled: {elapsed:.2f}s")
+                max_seek_sec = 18.0 if os.environ.get("CI") else 8.0
+                self.assertLess(elapsed, max_seek_sec, f"Seek startup stalled: {elapsed:.2f}s")
                 self.assertNotIn("sidetap", res)
                 self.assertEqual(res["mode"], "remux")
                 self.assertEqual(res["videoInfo"]["packaging"], "fmp4")

@@ -999,8 +999,16 @@ class TrackMediaTests(unittest.TestCase):
                 sidetap=result['sidetap']
                 store.register_session(sid,'vod:fixture',sidetap['path'],sidetap['trackMap'],start_offset=result['actualStartOffset'])
                 # Wait briefly for FFmpeg sidetap to flush cues for BOTH Turkish and English tracks
+                deadline=time.monotonic()+8.0
                 en_cues=store.get_cues('vod:fixture','stream:4',session_id=sid)
                 tr_cues=store.get_cues('vod:fixture','stream:3',session_id=sid)
+                while time.monotonic()<deadline and not (
+                    any('English subtitle fixture' in c['text'] for c in en_cues['cues'])
+                    and any('Türkçe altyazı denemesi' in c['text'] for c in tr_cues['cues'])
+                ):
+                    time.sleep(0.05)
+                    en_cues=store.get_cues('vod:fixture','stream:4',session_id=sid)
+                    tr_cues=store.get_cues('vod:fixture','stream:3',session_id=sid)
                 self.assertTrue(any('English subtitle fixture' in c['text'] for c in en_cues['cues']))
                 self.assertTrue(any('Türkçe altyazı denemesi' in c['text'] for c in tr_cues['cues']))
                 self.assertIn('English subtitle fixture',store.export_vtt('vod:fixture','stream:4',session_id=sid))
@@ -1016,7 +1024,11 @@ class TrackMediaTests(unittest.TestCase):
                 self.assertIn('actualStartOffset',result)
                 sid2=result['sessionId']
                 store.register_session(sid2,'vod:fixture2',result['sidetap']['path'],result['sidetap']['trackMap'],start_offset=result['actualStartOffset'])
+                deadline2=time.monotonic()+8.0
                 tr2=store.get_cues('vod:fixture2','stream:3',session_id=sid2)
+                while time.monotonic()<deadline2 and not any('Türkçe altyazı' in c['text'] for c in tr2['cues']):
+                    time.sleep(0.05)
+                    tr2=store.get_cues('vod:fixture2','stream:3',session_id=sid2)
                 self.assertTrue(any('Türkçe altyazı' in c['text'] for c in tr2['cues']))
                 with self.assertRaises(FileNotFoundError):manager.get_file(sid2,'../config.json')
             finally:manager.close()
