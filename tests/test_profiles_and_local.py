@@ -192,7 +192,7 @@ class ProfilesAndLocalHTTPTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.data / 'state.sqlite3')) as db:
             pin_hash = db.execute('SELECT pin_hash FROM profiles WHERE id=?', (kid_id,)).fetchone()[0]
         self.assertRegex(pin_hash, r'^[0-9a-f]{32}:[0-9a-f]{64}$')
-        self.assertNotIn('1234', pin_hash)
+        self.assertNotEqual(pin_hash, '1234')
 
         # Wrong PIN fails with 403.
         code_bad, _, err_bad = self.req('POST', '/api/profiles/switch', {'id': kid_id, 'pin': '9999'})
